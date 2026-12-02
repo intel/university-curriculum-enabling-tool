@@ -23,6 +23,10 @@ from util import (
     validate_and_sanitize_cache_dir,
     create_cache_directory,
     validate_and_sanitize_model_id,
+    validate_and_sanitize_revision,
+    is_trust_remote_code_allowed,
+    resolve_pinned_revision,
+    check_model_size,
     sanitize_parsed_args,
     break_taint_chain,
 )
@@ -232,15 +236,36 @@ class OVMSModelManager:
                 json.dump(minimal_config, f, indent=2)
             print(f"Created new config file at {self.config_path}")
 
-    def download_model(self, model_id: str) -> str:
-        """Download model from HuggingFace Hub."""
+    def _check_model_size(self, model_id: str, revision: Optional[str]) -> None:
+        """T10 mitigation: reject models whose reported size exceeds the configured limit."""
+        check_model_size(model_id, revision)
+
+    def _resolve_revision(self, model_id: str, revision: Optional[str]) -> Optional[str]:
+        """
+        T10 mitigation: pin to an explicit, immutable commit SHA instead of a
+        mutable branch reference, so the reviewed content is what gets
+        downloaded and converted.
+        """
+        return resolve_pinned_revision(model_id, revision)
+
+    def download_model(self, model_id: str, revision: Optional[str] = None) -> str:
+        """
+        Download model from HuggingFace Hub.
+
+        T10 mitigation: enforces a size limit and pins the download to an
+        explicit revision rather than a mutable branch reference.
+        """
         print(f"Downloading model: {model_id}...")
         validated_model_id = validate_and_sanitize_model_id(model_id)
+        self._check_model_size(validated_model_id, revision)
+        pinned_revision = self._resolve_revision(validated_model_id, revision)
 
         path = snapshot_download(
-            repo_id=validated_model_id, cache_dir=self.hf_cache_dir
+            repo_id=validated_model_id,
+            cache_dir=self.hf_cache_dir,
+            revision=pinned_revision,
         )
-        print(f"✓ Model downloaded to: {path}")
+        print(f"✓ Model downloaded to: {path} (revision: {pinned_revision or 'default'})")
         return path
 
     def export_model(
@@ -251,12 +276,14 @@ class OVMSModelManager:
         device: str = "CPU",
         max_doc_length: int = 16000,
         downloaded_path: Optional[str] = None,
+        revision: Optional[str] = None,
     ) -> str:
         """
         Export model to OpenVINO IR format with proper directory structure.
         """
         validated_model_id = validate_and_sanitize_model_id(model_id)
         source_model = validated_model_id
+        allow_trust_remote_code = is_trust_remote_code_allowed(validated_model_id)
 
         if downloaded_path and (
             os.path.isfile(os.path.join(downloaded_path, "openvino_model.xml"))
@@ -268,7 +295,12 @@ class OVMSModelManager:
             source_model = downloaded_path
             print(f"Using pre-converted OpenVINO model from: {downloaded_path}")
 
-        elif task in ("embeddings", "reranking") and not downloaded_path:
+        elif downloaded_path:
+            # Already downloaded locally — reuse the local snapshot so
+            # conversion can run with network access restricted (T10).
+            source_model = downloaded_path
+
+        elif task in ("embeddings", "reranking"):
             try:
                 if is_sentence_transformer_model(validated_model_id):
                     print(
@@ -283,8 +315,18 @@ class OVMSModelManager:
             except Exception as e:
                 print(
                     f"Warning: SentenceTransformer extraction failed: {e}\n"
-                    f"Falling back to direct model ID export (may fail)."
+                    f"Falling back to direct model download before export."
                 )
+
+            if source_model == validated_model_id:
+                # Not a SentenceTransformer wrapper (or extraction failed) —
+                # pre-download the snapshot so conversion runs offline (T10).
+                source_model = self.download_model(validated_model_id, revision)
+
+        else:
+            # text_generation (and any other HF-based task): pre-download the
+            # snapshot so conversion runs with network access restricted (T10).
+            source_model = self.download_model(validated_model_id, revision)
 
         model_provider = model_id.split("/")[0] if "/" in model_id else "local"
         model_name = model_id.split("/")[-1] if "/" in model_id else model_id
@@ -325,6 +367,7 @@ class OVMSModelManager:
                 config_file_path=self.config_path,
                 truncate=True,
                 overwrite_models=False,
+                allow_trust_remote_code=allow_trust_remote_code,
             )
         elif task == "reranking":
             export_rerank_model(
@@ -337,6 +380,7 @@ class OVMSModelManager:
                 config_file_path=self.config_path,
                 max_doc_length=max_doc_length,
                 overwrite_models=False,
+                allow_trust_remote_code=allow_trust_remote_code,
             )
         else:
             export_text_generation_model(
@@ -346,6 +390,7 @@ class OVMSModelManager:
                 precision=precision,
                 task_parameters=task_parameters,
                 config_file_path=self.config_path,
+                allow_trust_remote_code=allow_trust_remote_code,
             )
 
         print(f"✓ Model exported successfully to {model_dir}")
@@ -358,6 +403,7 @@ class OVMSModelManager:
         precision: str = "int8",
         device: str = "CPU",
         max_doc_length: int = 16000,
+        revision: Optional[str] = None,
     ) -> Dict[str, str]:
         """
         Ensure model is downloaded, exported, and configured for OVMS.
@@ -374,7 +420,7 @@ class OVMSModelManager:
         if model_id.startswith("OpenVINO/"):
             print(f"Downloading pre-converted OpenVINO model: {model_id}")
             try:
-                downloaded_path = self.download_model(model_id)
+                downloaded_path = self.download_model(model_id, revision)
             except Exception as e:
                 raise RuntimeError(f"Failed to download pre-converted model: {e}")
         else:
@@ -384,7 +430,7 @@ class OVMSModelManager:
 
         try:
             model_dir = self.export_model(
-                model_id, task, precision, device, max_doc_length, downloaded_path
+                model_id, task, precision, device, max_doc_length, downloaded_path, revision
             )
         except Exception as e:
             raise RuntimeError(f"Failed to export model: {e}")
@@ -470,6 +516,12 @@ if __name__ == "__main__":
         default=16000,
         help="Maximum document length in tokens for reranking models (default: 16000)",
     )
+    parser.add_argument(
+        "--revision",
+        dest="revision",
+        default=None,
+        help="Pin download/conversion to a specific revision (commit SHA, branch, or tag)",
+    )
 
     args = parser.parse_args()
 
@@ -488,6 +540,7 @@ if __name__ == "__main__":
         model_id, task, precision, device = sanitize_parsed_args(
             model_id, task, args.precision, args.device
         )
+        revision = validate_and_sanitize_revision(args.revision)
     except ValueError as e:
         print("Invalid arguments:", e)
         sys.exit(2)
@@ -512,6 +565,7 @@ if __name__ == "__main__":
             precision=args.precision,
             device=args.device,
             max_doc_length=args.max_doc_length,
+            revision=revision,
         )
 
         print(f"\n{'='*60}")

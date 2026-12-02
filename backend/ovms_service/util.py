@@ -5,6 +5,14 @@ import re
 
 MAX_PATH_LENGTH = 4096
 
+# T10 mitigation: remote code execution is disabled unless the caller
+# explicitly opts a model into the allowlist via this environment variable.
+TRUST_REMOTE_CODE_ALLOWLIST_ENV = "UCET_TRUST_REMOTE_CODE_ALLOWLIST"
+
+# T10 mitigation: default cap on downloaded/converted model size (bytes).
+DEFAULT_MAX_MODEL_SIZE_BYTES = 20 * 1024 * 1024 * 1024  # 20 GiB
+MAX_MODEL_SIZE_ENV = "UCET_MAX_MODEL_SIZE_BYTES"
+
 
 def validate_and_sanitize_cache_dir(cache_dir: str) -> str:
     """
@@ -371,3 +379,154 @@ def sanitize_parsed_args(
     validated_device = validate_and_sanitize_target_device(device)
 
     return validated_model_id, normalized_task, prec, validated_device
+
+
+def is_trust_remote_code_allowed(model_id: str) -> bool:
+    """
+    T10 mitigation: remote code execution during model conversion is disabled
+    by default. It is only enabled for a model when that model is explicitly
+    listed in the UCET_TRUST_REMOTE_CODE_ALLOWLIST environment variable.
+
+    The variable is a comma-separated list of entries, each either an exact
+    "organization/model" id or an "organization/*" wildcard.
+
+    Args:
+        model_id: The already-validated model id (organization/model or local name)
+
+    Returns:
+        bool: True only if the model is explicitly approved for remote code execution
+    """
+    allowlist_raw = os.environ.get(TRUST_REMOTE_CODE_ALLOWLIST_ENV, "")
+    if not allowlist_raw.strip():
+        return False
+
+    entries = {entry.strip() for entry in allowlist_raw.split(",") if entry.strip()}
+    if model_id in entries:
+        return True
+
+    if "/" in model_id:
+        organization = model_id.split("/", 1)[0]
+        if f"{organization}/*" in entries:
+            return True
+
+    return False
+
+
+def validate_and_sanitize_revision(revision: str | None) -> str | None:
+    """
+    Validate and sanitize an optional HuggingFace repository revision
+    (branch name, tag, or commit SHA) used to pin model downloads.
+
+    Args:
+        revision: The revision string to validate, or None
+
+    Returns:
+        str | None: The validated revision, or None if not provided
+
+    Raises:
+        ValueError: If the revision is invalid or poses security risks
+    """
+    if revision is None:
+        return None
+
+    if not isinstance(revision, str):
+        raise ValueError("Revision must be a string")
+
+    revision = revision.strip()
+    if not revision:
+        return None
+
+    if len(revision) > 128:
+        raise ValueError("Revision is too long (>128 characters)")
+
+    if ".." in revision or revision.startswith("/") or "\\" in revision:
+        raise ValueError(f"Invalid revision: {revision}")
+
+    if not re.match(r"^[a-zA-Z0-9._/-]+$", revision):
+        raise ValueError(f"Invalid characters in revision: {revision}")
+
+    return revision
+
+
+def get_max_model_size_bytes() -> int:
+    """
+    T10 mitigation: return the configured maximum allowed model size in bytes.
+
+    Reads UCET_MAX_MODEL_SIZE_BYTES from the environment and falls back to
+    DEFAULT_MAX_MODEL_SIZE_BYTES when unset or invalid.
+    """
+    raw_value = os.environ.get(MAX_MODEL_SIZE_ENV)
+    if not raw_value:
+        return DEFAULT_MAX_MODEL_SIZE_BYTES
+
+    try:
+        value = int(raw_value)
+        if value <= 0:
+            return DEFAULT_MAX_MODEL_SIZE_BYTES
+        return value
+    except ValueError:
+        return DEFAULT_MAX_MODEL_SIZE_BYTES
+
+
+def resolve_pinned_revision(model_id: str, revision: str | None = None) -> str | None:
+    """
+    T10 mitigation: resolve an explicit, immutable commit SHA for a model
+    instead of relying on a mutable branch reference such as "main".
+
+    If a revision is already provided, it is validated and returned as-is.
+    Otherwise the current HEAD commit SHA is resolved via the HuggingFace
+    Hub API on a best-effort basis (failures are logged and treated as
+    "no pin available", not a fatal error).
+
+    Args:
+        model_id: The already-validated model id
+        revision: An optional caller-supplied revision
+
+    Returns:
+        str | None: The pinned revision, or None if one could not be resolved
+    """
+    validated_revision = validate_and_sanitize_revision(revision)
+    if validated_revision:
+        return validated_revision
+
+    try:
+        from huggingface_hub import HfApi
+
+        info = HfApi().model_info(model_id)
+        if info and info.sha:
+            print(f"Pinning '{model_id}' to resolved revision: {info.sha}")
+            return info.sha
+    except Exception as e:
+        print(f"Warning: could not resolve a pinned revision for {model_id}: {e}")
+
+    return None
+
+
+def check_model_size(model_id: str, revision: str | None = None) -> None:
+    """
+    T10 mitigation: reject models whose reported size exceeds the configured
+    maximum (see get_max_model_size_bytes). This is a best-effort check: if
+    size metadata is unavailable the check is skipped rather than blocking
+    legitimate usage.
+
+    Raises:
+        ValueError: If the model's reported size exceeds the configured limit
+    """
+    try:
+        from huggingface_hub import HfApi
+
+        info = HfApi().model_info(model_id, revision=revision, files_metadata=True)
+        total_size = sum((sibling.size or 0) for sibling in (info.siblings or []))
+    except Exception as e:
+        print(f"Warning: could not determine size for {model_id}: {e}")
+        return
+
+    if total_size <= 0:
+        return
+
+    max_size = get_max_model_size_bytes()
+    if total_size > max_size:
+        raise ValueError(
+            f"Model '{model_id}' is too large to download/convert: "
+            f"{total_size} bytes exceeds the configured limit of {max_size} bytes"
+        )

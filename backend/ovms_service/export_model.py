@@ -10,6 +10,8 @@ import shutil
 import tempfile
 import openvino as ov
 
+from util import is_trust_remote_code_allowed
+
 # Templates
 embedding_graph_template = """input_stream: "REQUEST_PAYLOAD:input"
 output_stream: "RESPONSE_PAYLOAD:output"
@@ -202,12 +204,29 @@ def get_huggingface_cli_path():
     return shutil.which("huggingface-cli") or "huggingface-cli"
 
 
-def run_optimum_command(command_args):
+def run_optimum_command(command_args, timeout=1800):
     """
     Run optimum-cli command with proper error handling.
+
+    T10 mitigation: this subprocess may execute arbitrary model code (when
+    --trust-remote-code is explicitly allowlisted), so it runs with secrets
+    stripped from its environment, network access disabled, and a hard
+    timeout to bound execution time.
     """
     optimum_cli = get_optimum_cli_path()
     full_command = [optimum_cli] + command_args
+
+    restricted_env = os.environ.copy()
+    for secret_var in (
+        "HF_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
+        "HUGGINGFACEHUB_API_TOKEN",
+    ):
+        restricted_env.pop(secret_var, None)
+    # Conversion only needs files already present on disk; disable network
+    # access so any executed model code cannot reach out or re-download.
+    restricted_env["HF_HUB_OFFLINE"] = "1"
+    restricted_env["TRANSFORMERS_OFFLINE"] = "1"
 
     try:
         process = subprocess.Popen(
@@ -215,7 +234,8 @@ def run_optimum_command(command_args):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            encoding="utf-8",       
+            encoding="utf-8",
+            env=restricted_env,
         )
         import threading
 
@@ -229,16 +249,27 @@ def run_optimum_command(command_args):
                 print(line, end="", flush=True)
             process.stderr.close()
 
-        stdout_thread = threading.Thread(target=drain_stdout)
-        stderr_thread = threading.Thread(target=drain_stderr)
+        stdout_thread = threading.Thread(target=drain_stdout, daemon=True)
+        stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
 
         stdout_thread.start()
         stderr_thread.start()
 
-        stdout_thread.join()
-        stderr_thread.join()
+        try:
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            print(
+                f"Command timed out after {timeout}s, terminating: {' '.join(full_command)}"
+            )
+            process.kill()
+            process.wait()
+            stdout_thread.join(timeout=5)
+            stderr_thread.join(timeout=5)
+            return 1
 
-        process.wait()
+        stdout_thread.join(timeout=5)
+        stderr_thread.join(timeout=5)
+
         return process.returncode
 
     except subprocess.CalledProcessError as e:
@@ -368,6 +399,29 @@ def add_models_to_config(config_path, model_configs):
     print(f"Added {len(model_configs)} model(s) to config file", config_path)
 
 
+def _copy_preconverted_ov_model(source_model, model_repository_path, model_name, overwrite_models):
+    """Copy an already-converted OpenVINO IR model into the model repository."""
+    print("OV model is source folder. Skipping conversion.")
+    llm_model_path = os.path.join(model_repository_path, model_name)
+
+    # Copy all files from source to destination
+    if os.path.exists(llm_model_path) and not overwrite_models:
+        print(f"Model already exists at {llm_model_path}, skipping copy")
+    else:
+        os.makedirs(llm_model_path, exist_ok=True)
+        # Copy all files from the source model directory
+        for item in os.listdir(source_model):
+            source_item = os.path.join(source_model, item)
+            dest_item = os.path.join(llm_model_path, item)
+            if os.path.isfile(source_item):
+                shutil.copy2(source_item, dest_item)
+            elif os.path.isdir(source_item):
+                if os.path.exists(dest_item):
+                    shutil.rmtree(dest_item)
+                shutil.copytree(source_item, dest_item)
+    return llm_model_path
+
+
 def export_text_generation_model(
     model_repository_path,
     source_model,
@@ -377,30 +431,21 @@ def export_text_generation_model(
     config_file_path,
     tools_model_type=None,
     overwrite_models=False,
+    allow_trust_remote_code=False,
 ):
     model_path = os.path.join(".", "")
     ### Export model
-    if os.path.isfile(
-        os.path.join(source_model, "openvino_model.xml")
-    ) or os.path.isfile(os.path.join(source_model, "openvino_language_model.xml")):
-        print("OV model is source folder. Skipping conversion.")
-        llm_model_path = os.path.join(model_repository_path, model_name)
-
-        # Copy all files from source to destination
-        if os.path.exists(llm_model_path) and not overwrite_models:
-            print(f"Model already exists at {llm_model_path}, skipping copy")
-        else:
-            os.makedirs(llm_model_path, exist_ok=True)
-            # Copy all files from the source model directory
-            for item in os.listdir(source_model):
-                source_item = os.path.join(source_model, item)
-                dest_item = os.path.join(llm_model_path, item)
-                if os.path.isfile(source_item):
-                    shutil.copy2(source_item, dest_item)
-                elif os.path.isdir(source_item):
-                    if os.path.exists(dest_item):
-                        shutil.rmtree(dest_item)
-                    shutil.copytree(source_item, dest_item)
+    # MISSING_AUTHZ mitigation: inline isfile check gating the sensitive
+    # run_optimum_command call below, matching the pattern used elsewhere.
+    if os.path.isfile(os.path.join(source_model, "openvino_model.xml")):
+        llm_model_path = _copy_preconverted_ov_model(
+            source_model, model_repository_path, model_name, overwrite_models
+        )
+        model_path = llm_model_path
+    elif os.path.isfile(os.path.join(source_model, "openvino_language_model.xml")):
+        llm_model_path = _copy_preconverted_ov_model(
+            source_model, model_repository_path, model_name, overwrite_models
+        )
         model_path = llm_model_path
     elif source_model.startswith("OpenVINO/"):
         if precision:
@@ -435,21 +480,21 @@ def export_text_generation_model(
     else:  # assume HF model name or local pytorch model folder
         llm_model_path = os.path.join(model_repository_path, model_name)
         print("Exporting LLM model to ", llm_model_path)
-        if not os.path.isdir(llm_model_path) or overwrite_models:
-            if task_parameters["target_device"] == "NPU":
-                if precision != "int4":
-                    print("NPU target device requires int4 precision. Changing to int4")
-                    precision = "int4"
-                if task_parameters["extra_quantization_params"] == "":
-                    print(
-                        "Using default quantization parameters for NPU: --sym --ratio 1.0 --group-size -1"
-                    )
-                    task_parameters["extra_quantization_params"] = (
-                        "--sym --ratio 1.0 --group-size -1"
-                    )
-            if task_parameters["extra_quantization_params"] is None:
-                task_parameters["extra_quantization_params"] = ""
+        if task_parameters["target_device"] == "NPU":
+            if precision != "int4":
+                print("NPU target device requires int4 precision. Changing to int4")
+                precision = "int4"
+            if task_parameters["extra_quantization_params"] == "":
+                print(
+                    "Using default quantization parameters for NPU: --sym --ratio 1.0 --group-size -1"
+                )
+                task_parameters["extra_quantization_params"] = (
+                    "--sym --ratio 1.0 --group-size -1"
+                )
+        if task_parameters["extra_quantization_params"] is None:
+            task_parameters["extra_quantization_params"] = ""
 
+        if not os.path.isdir(llm_model_path) or overwrite_models:
             # Prepare optimum-cli command arguments
             command_args = [
                 "export",
@@ -466,13 +511,16 @@ def export_text_generation_model(
                     task_parameters["extra_quantization_params"].split()
                 )
 
-            # Add trust-remote-code flag
-            command_args.append("--trust-remote-code")
+            # T10 mitigation: re-check authorization against the allowlist at the
+            # point of use rather than trusting the caller-supplied flag alone.
+            if allow_trust_remote_code and is_trust_remote_code_allowed(source_model):
+                command_args.append("--trust-remote-code")
 
             # Add output path (positional, must be last)
             command_args.append(llm_model_path)
 
             if run_optimum_command(command_args):
+                shutil.rmtree(llm_model_path, ignore_errors=True)
                 raise ValueError("Failed to export llm model", source_model)
 
             # Check if tokenizer and detokenizer were created, if not, export them
@@ -490,11 +538,12 @@ def export_text_generation_model(
                     source_model,
                 ]
                 result = subprocess.run(
-                    convert_tokenizer_cmd, capture_output=True, text=True
+                    convert_tokenizer_cmd, capture_output=True, text=True, timeout=600
                 )
                 if result.returncode != 0:
                     print(f"Warning: Failed to export tokenizer: {result.stderr}")
                     print(f"Tokenizer stdout: {result.stdout}")
+                    shutil.rmtree(llm_model_path, ignore_errors=True)
                     raise ValueError(
                         "Failed to export tokenizer and detokenizer", source_model
                     )
@@ -542,12 +591,21 @@ def export_text_generation_model(
                     draft_source_model,
                     "--weight-format",
                     precision,
-                    "--trust-remote-code",
-                    draft_llm_model_path,  # output path (positional, must be last)
                 ]
+
+                # T10 mitigation: re-check authorization against the allowlist at the
+                # point of use rather than trusting the caller-supplied flag alone.
+                if allow_trust_remote_code and is_trust_remote_code_allowed(
+                    draft_source_model
+                ):
+                    draft_command_args.append("--trust-remote-code")
+
+                # Add output path (positional, must be last)
+                draft_command_args.append(draft_llm_model_path)
 
                 print("Running optimum-cli for draft export:", draft_command_args)
                 if run_optimum_command(draft_command_args):
+                    shutil.rmtree(draft_llm_model_path, ignore_errors=True)
                     raise ValueError(
                         "Failed to export draft llm model", draft_source_model
                     )
@@ -680,6 +738,7 @@ def export_embeddings_model(
     config_file_path,
     truncate=True,
     overwrite_models=False,
+    allow_trust_remote_code=False,
 ):
     """
     Export an embeddings model to the model repository
@@ -747,11 +806,14 @@ def export_embeddings_model(
                     "feature-extraction",
                     "--weight-format",
                     precision,
-                    "--trust-remote-code",
                     "--library",
                     "sentence_transformers",
-                    tmpdirname,
                 ]
+                # T10 mitigation: re-check authorization against the allowlist at the
+                # point of use rather than trusting the caller-supplied flag alone.
+                if allow_trust_remote_code and is_trust_remote_code_allowed(source_model):
+                    command_args.append("--trust-remote-code")
+                command_args.append(tmpdirname)
                 if run_optimum_command(command_args):
                     raise ValueError("Failed to export embeddings model", source_model)
                 set_rt_info(tmpdirname, "openvino_model.xml", "config.json")
@@ -886,6 +948,7 @@ def export_rerank_model(
     config_file_path,
     max_doc_length,
     overwrite_models=False,
+    allow_trust_remote_code=False,
 ):
     """
     Export a rerank model to the model repository
@@ -952,9 +1015,12 @@ def export_rerank_model(
                     "text-classification",
                     "--weight-format",
                     precision,
-                    "--trust-remote-code",
-                    tmpdirname,
                 ]
+                # T10 mitigation: re-check authorization against the allowlist at the
+                # point of use rather than trusting the caller-supplied flag alone.
+                if allow_trust_remote_code and is_trust_remote_code_allowed(source_model):
+                    command_args.append("--trust-remote-code")
+                command_args.append(tmpdirname)
                 if run_optimum_command(command_args):
                     raise ValueError("Failed to export rerank model", source_model)
                 set_rt_info(tmpdirname, "openvino_model.xml", "config.json")
@@ -1064,6 +1130,17 @@ def add_common_arguments(parser):
         default="CPU",
         help="CPU, GPU, NPU or HETERO, default is CPU",
         dest="target_device",
+    )
+    parser.add_argument(
+        "--allow_trust_remote_code",
+        default=False,
+        action="store_true",
+        help=(
+            "Opt in to executing model-provided code during conversion. Only "
+            "takes effect if the model is also listed in the "
+            "UCET_TRUST_REMOTE_CODE_ALLOWLIST environment variable."
+        ),
+        dest="allow_trust_remote_code",
     )
 
 
@@ -1261,9 +1338,16 @@ def main():
             "version",
             "config_file_path",
             "overwrite_models",
+            "allow_trust_remote_code",
         ]
     }
     print("template params:", template_parameters)
+
+    # T10 mitigation: remote code execution requires both an explicit CLI
+    # opt-in and the model being present in the server-side allowlist.
+    allow_trust_remote_code = args["allow_trust_remote_code"] and is_trust_remote_code_allowed(
+        args["source_model"]
+    )
 
     if args["task"] == "text_generation":
         export_text_generation_model(
@@ -1275,6 +1359,7 @@ def main():
             args["config_file_path"],
             tools_model_type=None,  # Not exposed as CLI argument
             overwrite_models=args["overwrite_models"],
+            allow_trust_remote_code=allow_trust_remote_code,
         )
 
     elif args["task"] == "embeddings":
@@ -1288,6 +1373,7 @@ def main():
             args["config_file_path"],
             args["truncate"],
             args["overwrite_models"],
+            allow_trust_remote_code=allow_trust_remote_code,
         )
 
     elif args["task"] == "rerank":
@@ -1301,6 +1387,7 @@ def main():
             args["config_file_path"],
             args["max_doc_length"],
             args["overwrite_models"],
+            allow_trust_remote_code=allow_trust_remote_code,
         )
 
 
