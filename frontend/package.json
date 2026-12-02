@@ -143,7 +143,7 @@
     "@humanfs/node": ">=0.16.8",
     "source-map-js": "^1.2.2",
     "happy-dom": "^21.0.4",
-    "glob": "^14.0.3",
+    "glob": "^14.0.7",
     "minimatch": "^11.0.0"
   }
 }
