@@ -15,6 +15,9 @@ from util import (
     create_cache_directory,
     validate_and_sanitize_model_id,
     validate_and_sanitize_target_device,
+    is_trust_remote_code_allowed,
+    resolve_pinned_revision,
+    check_model_size,
 )
 import json
 import re
@@ -165,10 +168,17 @@ def signal_handler(signum, frame):
 def download_model(model_id: str, model_dir: str):
     """
     Download the model from Hugging Face Hub if it is not already present.
+
+    T10 mitigation: enforces a size limit and pins the download to an
+    explicit revision rather than a mutable branch reference.
     """
     try:
         print(f"Downloading model: {model_id}...")
-        path = snapshot_download(repo_id=model_id, cache_dir=model_dir)
+        check_model_size(model_id)
+        pinned_revision = resolve_pinned_revision(model_id)
+        path = snapshot_download(
+            repo_id=model_id, cache_dir=model_dir, revision=pinned_revision
+        )
         return path
     except Exception as e:
         print(f"Error downloading {model_id}: {e}")
@@ -354,10 +364,17 @@ def parse_args():
 
 
 def prepare_model_env(
-    model_id: str, model_dir: str, device: str = "CPU", precision: str = "int4"
+    model_id: str,
+    model_dir: str,
+    device: str = "CPU",
+    precision: str = "int4",
+    source_model_path: Optional[str] = None,
 ):
     print(f"Preparing model environment for {model_id} ...")
     validated_model_id = validate_and_sanitize_model_id(model_id)
+    # T10 mitigation: prefer the already-downloaded local snapshot so
+    # conversion (which may execute model code) can run offline.
+    source_model = source_model_path or validated_model_id
     config_file_path = os.path.join(model_dir, "config.json")
 
     if not os.path.exists(model_dir):
@@ -383,12 +400,13 @@ def prepare_model_env(
             "enable_tool_guided_generation": True,
         }
         export_text_generation_model(
-            source_model=validated_model_id,
+            source_model=source_model,
             model_name=model_id,
             model_repository_path=model_dir,
             precision=precision,
             task_parameters=task_parameters,
             config_file_path=config_file_path,
+            allow_trust_remote_code=is_trust_remote_code_allowed(validated_model_id),
         )
         print(f"Model exported successfully to {model_dir}")
     except Exception as e:
@@ -449,9 +467,10 @@ def main():
             model_name = model_id.split("/")[-1]
 
             if not model_provider == "OpenVINO":
+                downloaded_model_path = None
                 try:
                     validated_model_id = validate_and_sanitize_model_id(model_id)
-                    download_model(validated_model_id, model_cache_dir)
+                    downloaded_model_path = download_model(validated_model_id, model_cache_dir)
                 except Exception as e:
                     print(f"Error downloading model {validated_model_id}: {e}")
                     raise RuntimeError(f"Failed to download model {validated_model_id}")
@@ -459,7 +478,10 @@ def main():
                 # Convert model
                 try:
                     prepare_model_env(
-                        model_id=validated_model_id, model_dir=model_dir, device=device
+                        model_id=validated_model_id,
+                        model_dir=model_dir,
+                        device=device,
+                        source_model_path=downloaded_model_path,
                     )
                     model_dir = os.path.join(model_dir, model_provider, model_name)
                 except Exception as e:
