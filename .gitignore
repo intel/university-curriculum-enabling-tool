@@ -15,6 +15,8 @@ venv/
 
 # Backend
 /backend/images
+/backend/upload_security/.pytest_cache
+/backend/upload_security/evidence/
 
 # Dependencies
 /node_modules

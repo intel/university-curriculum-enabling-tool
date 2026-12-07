@@ -1,6 +1,7 @@
 // Copyright (C) 2025 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
+import path from 'path'
 import { extractFileData, FileType } from '@/lib/extract-file-data'
 import { generateEmbeddings } from '@/lib/embedding/generate-embedding'
 import sharp from 'sharp'
@@ -8,6 +9,23 @@ import type { PayloadRequest } from 'payload'
 
 // Only formats supported by sharp
 const validFormats = ['jpeg', 'png', 'webp', 'gif', 'tiff', 'svg', 'avif', 'bmp', 'heif']
+
+// T9 mitigation: reject oversized or mistyped uploads before any parsing begins.
+const MAX_UPLOAD_BYTES = Number(process.env.UCET_MAX_UPLOAD_BYTES ?? 50 * 1024 * 1024)
+// Same default as the backend so embedded-image pixel limits match across both services.
+const MAX_IMAGE_PIXELS = Number(process.env.UCET_MAX_IMAGE_PIXELS ?? 40_000_000)
+const PDF_MAGIC_BYTES = Buffer.from('%PDF-', 'utf-8')
+const ALLOWED_EXTENSIONS = ['.pdf', '.txt', '.md']
+
+/** Input rejected by upload validation; `status` is the HTTP status to return. */
+export class UploadValidationError extends Error {
+  status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'UploadValidationError'
+    this.status = status
+  }
+}
 
 // Interface for file object
 interface FileObject {
@@ -32,6 +50,39 @@ interface ImageObject {
 }
 
 /**
+ * Validates that a file's content matches what its name/extension claims,
+ * rejecting mislabeled or polyglot uploads before any parser sees the bytes.
+ */
+function validateFileSignature(file: FileObject): void {
+  const ext = path.extname(file.name).toLowerCase()
+  const looksLikePdf = file.mimetype.includes('pdf') || ext === '.pdf'
+
+  if (looksLikePdf) {
+    if (!file.data.subarray(0, PDF_MAGIC_BYTES.length).equals(PDF_MAGIC_BYTES)) {
+      throw new UploadValidationError('File does not have a valid PDF signature.', 415)
+    }
+    return
+  }
+
+  const looksLikeText =
+    ext === '.txt' || ext === '.md' || file.mimetype.includes('text') || file.mimetype.includes('markdown')
+  if (looksLikeText) {
+    // NUL bytes or invalid UTF-8 indicate binary content masquerading as text.
+    let validUtf8 = !file.data.includes(0)
+    if (validUtf8) {
+      try {
+        new TextDecoder('utf-8', { fatal: true }).decode(file.data)
+      } catch {
+        validUtf8 = false
+      }
+    }
+    if (!validUtf8) {
+      throw new UploadValidationError('File content does not look like valid text.', 415)
+    }
+  }
+}
+
+/**
  * Handles the file upload process, including extracting file data,
  * transcribing audio if necessary, and storing the file and its embeddings.
  *
@@ -43,11 +94,36 @@ export async function fileUploadHandler(req: PayloadRequest): Promise<FileUpload
   if (!req.formData) {
     throw new Error('formData is undefined')
   }
-  const formData = await req.formData()
-  const fileBlob = formData.get('file') as File
 
-  if (!fileBlob) {
-    throw new Error('No file uploaded')
+  // Reject on the declared length before the multipart body is buffered into memory.
+  const declaredLength = Number(req.headers?.get('content-length'))
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_UPLOAD_BYTES) {
+    throw new UploadValidationError(
+      `File exceeds the maximum allowed size of ${MAX_UPLOAD_BYTES} bytes.`,
+      413,
+    )
+  }
+
+  const formData = await req.formData()
+  const fileEntry = formData.get('file')
+
+  if (!fileEntry) {
+    throw new UploadValidationError('No file uploaded', 400)
+  }
+  if (typeof fileEntry === 'string') {
+    throw new UploadValidationError('The "file" field must be a file.', 400)
+  }
+  const fileBlob = fileEntry as File
+
+  if (fileBlob.size > MAX_UPLOAD_BYTES) {
+    throw new UploadValidationError(
+      `File exceeds the maximum allowed size of ${MAX_UPLOAD_BYTES} bytes.`,
+      413,
+    )
+  }
+
+  if (!ALLOWED_EXTENSIONS.includes(path.extname(fileBlob.name ?? '').toLowerCase())) {
+    throw new UploadValidationError('Unsupported file type.', 415)
   }
 
   const arrayBuffer = await fileBlob.arrayBuffer()
@@ -58,6 +134,8 @@ export async function fileUploadHandler(req: PayloadRequest): Promise<FileUpload
     mimetype: fileBlob.type || `application/octet-stream`,
     size: buffer.length,
   }
+
+  validateFileSignature(file)
 
   const { text, type, images } = await extractFileData(file)
 
@@ -182,8 +260,13 @@ async function storeFileAndEmbeddings(
       continue
     }
 
-    const imageFile = sharp(imageBuffer)
-    const metadata = await imageFile.metadata()
+    let metadata
+    try {
+      metadata = await sharp(imageBuffer, { limitInputPixels: MAX_IMAGE_PIXELS }).metadata()
+    } catch (err) {
+      console.warn(`Skipping unreadable/oversized embedded image: ${filename}`, err)
+      continue
+    }
 
     let format: string
     const formatFromMetadata =
