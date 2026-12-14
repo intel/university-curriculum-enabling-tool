@@ -435,9 +435,7 @@ EOF
     cd "$SCRIPT_DIR" || exit 1
     # ─────────────────────────────────────────────────────────────────────────
 
-    echo "Building the application for persona: $PERSONA..."
-    "$NODE_BIN" scripts/utils.mjs build $PERSONA $FORCE_FLAG
-
+    # create-package performs its own clean build.
     echo "Creating/updating distribution package..."
 
     echo "Creating distribution package for persona: $PERSONA..."
@@ -530,6 +528,22 @@ else
   else
     echo "Runtime dependencies already installed. Use --force to reinstall."
   fi
+
+  # Packages ship with a blank PAYLOAD_SECRET; each installation generates its own.
+  for STANDALONE_ENV in "$SCRIPT_DIR"/next-*/standalone/.env; do
+    [ -f "$STANDALONE_ENV" ] || continue
+    if grep -Eq '^PAYLOAD_SECRET=(""|)$' "$STANDALONE_ENV"; then
+      if ! PAYLOAD_SECRET=$(openssl rand -base64 32); then
+        echo "ERROR: Failed to generate PAYLOAD_SECRET for $STANDALONE_ENV"
+        exit 1
+      fi
+      sed -i -E "/^PAYLOAD_SECRET=(\"\")?$/c\PAYLOAD_SECRET=\"$PAYLOAD_SECRET\"" "$STANDALONE_ENV"
+      chmod 600 "$STANDALONE_ENV"
+      echo "Generated PAYLOAD_SECRET in ${STANDALONE_ENV#"$SCRIPT_DIR"/}"
+    else
+      echo "PAYLOAD_SECRET already set in ${STANDALONE_ENV#"$SCRIPT_DIR"/}"
+    fi
+  done
 
   ensure_python_venv
   # ─────────────────────────────────────────────────────────────────────────

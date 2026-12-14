@@ -14,6 +14,18 @@ import { spawnSync } from 'child_process';
 import { createWriteStream } from 'fs';
 import { pipeline } from 'stream/promises';
 import { Readable } from 'stream';
+import { randomBytes } from 'crypto';
+import {
+  MANIFEST_NAME,
+  collectKnownSecrets,
+  compareArchiveToManifest,
+  createDistCopyFilter,
+  defaultEnvFiles,
+  sha256File,
+  verifyDistDirectory,
+  writeArchiveChecksum,
+  writeManifest,
+} from './dist-verify.mjs';
 
 import {
   startProcess,
@@ -291,7 +303,7 @@ export const ALLOWED_COMMANDS_CONFIG = {
     path: npmCommand,
     aliases: ['npm', npmCommand],
     allowedArgs: new Set([
-      'install', 'run', 'list',
+      'install', 'ci', 'run', 'list', 'migrate',
       'build:faculty', 'build:lecturer', 'build:student',
       '--no-progress', '--no-color',
     ]),
@@ -442,6 +454,43 @@ function isSafeRelativePath(inputPath) {
     if (segment && !ALLOWED_PATH_REGEX.test(segment)) return false;
   }
   return true;
+}
+
+// Copies a validated string character by character so no taint is carried over from its source.
+function rebuildString(value) {
+  let copy = '';
+  for (const ch of value) copy += ch;
+  return copy;
+}
+
+// Returns baseDir-contained, allow-listed absolute path; throws otherwise.
+function toSafePath(inputPath, baseDir = ROOT_DIR) {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedInput = path.resolve(inputPath);
+  if (resolvedInput !== resolvedBase && !resolvedInput.startsWith(resolvedBase + path.sep)) {
+    throw new Error(`Path escapes base directory: ${inputPath}`);
+  }
+  for (const segment of path.relative(resolvedBase, resolvedInput).split(path.sep)) {
+    if (segment === '..' || (segment && !ALLOWED_PATH_REGEX.test(segment))) {
+      throw new Error(`Unsafe path segment '${segment}' in: ${inputPath}`);
+    }
+  }
+  return rebuildString(resolvedInput);
+}
+
+const SPAWN_ENV_ALLOWLIST = new Set(['DATABASE_URL', 'PAYLOAD_SECRET']);
+const SAFE_ENV_VALUE_REGEX = /^[\x20-\x7E]*$/;
+
+function applyExtraEnv(env, extraEnv) {
+  for (const [key, value] of Object.entries(extraEnv)) {
+    if (!SPAWN_ENV_ALLOWLIST.has(key)) {
+      throw new Error(`Blocked execution: environment variable '${key}' is not allowed.`);
+    }
+    if (typeof value !== 'string' || !SAFE_ENV_VALUE_REGEX.test(value)) {
+      throw new Error(`Blocked execution: invalid value for environment variable '${key}'.`);
+    }
+    env[rebuildString(key)] = rebuildString(value);
+  }
 }
 
 function getPersonaFromKey(persona) {
@@ -877,12 +926,21 @@ function spawnCommand(command, args, options = {}) {
       }
     }
 
+    const { env: extraEnv, ...spawnOptions } = options;
+    if (extraEnv) {
+      try {
+        applyExtraEnv(env, extraEnv);
+      } catch (error) {
+        return reject(error);
+      }
+    }
+
     const sanitizedCommand = getSanitizedCommandPath(finalCommand);
     const proc = spawn(sanitizedCommand.executablePath, finalArgs, {
       stdio: 'inherit',
       shell: false,
       env,
-      ...options,
+      ...spawnOptions,
     });
 
     proc.on('close', (code) => {
@@ -928,7 +986,7 @@ function checkDistExists(persona) {
   return fs.existsSync(distDir) && fs.existsSync(zipFile);
 }
 
-export async function buildPersona(persona, force = false) {
+export async function buildPersona(persona, force = false, { clean = false } = {}) {
   console.log(`Building for persona: ${persona}`);
   const { isDistPackage, frontend, root } = resolvePaths({ persona });
   if (isDistPackage) {
@@ -945,9 +1003,20 @@ export async function buildPersona(persona, force = false) {
     } else {
       throw new Error(`Unsafe frontend directory detected: ${frontend}`);
     }
-    if (!fs.existsSync(path.join(frontend, 'node_modules'))) {
-      console.log('Installing frontend dependencies...');
-      await spawnCommand(npmCommand, ['install', '--no-progress', '--no-color']);
+    if (clean) {
+      // The faculty build also rebuilds lecturer and student, so all three outputs are discarded.
+      const personasToClean = persona.toLowerCase() === 'faculty'
+        ? ['faculty', 'lecturer', 'student']
+        : [persona.toLowerCase()];
+      for (const name of personasToClean) {
+        const staleBuildDir = toSafePath(path.join(frontend, `next-${getPersonaFromKey(name)}`));
+        fs.removeSync(staleBuildDir);
+        console.log(`Removed previous build output: ${staleBuildDir}`);
+      }
+    }
+    if (clean || !fs.existsSync(path.join(frontend, 'node_modules'))) {
+      console.log('Installing frontend dependencies from package-lock.json...');
+      await spawnCommand(npmCommand, ['ci', '--no-progress', '--no-color']);
     }
     let buildCommand;
     switch (persona.toLowerCase()) {
@@ -995,7 +1064,7 @@ export async function createDistPackage(persona, force = false) {
 
   try {
     console.log(`\n[1/12] Building persona ${safePersona}...`);
-    const buildResult = await buildPersona(safePersona, force);
+    const buildResult = await buildPersona(safePersona, true, { clean: true });
     if (!buildResult.success) {
       throw new Error(`Build failed for persona ${safePersona}`);
     }
@@ -1025,19 +1094,30 @@ export async function createDistPackage(persona, force = false) {
     const zipFile = `${distDir}.zip`;
 
     console.log(`Step 4: Preparing distribution directory structure...`);
-    if (force) {
-      console.log(`Step 5: Cleaning up existing distribution package...`);
-      if (fs.existsSync(distDir)) {
-        fs.removeSync(distDir);
-        console.log(`Removed existing distDir: ${distDir}`);
-      }
-      if (fs.existsSync(zipFile)) {
-        fs.removeSync(zipFile);
-        console.log(`Removed existing zip: ${zipFile}`);
-      }
+    console.log(`Step 5: Cleaning up existing distribution package...`);
+    if (fs.existsSync(distDir)) {
+      fs.removeSync(distDir);
+      console.log(`Removed existing distDir: ${distDir}`);
     }
+    if (fs.existsSync(zipFile)) {
+      fs.removeSync(zipFile);
+      console.log(`Removed existing zip: ${zipFile}`);
+    }
+    fs.removeSync(`${zipFile}.sha256`);
 
     fs.mkdirSync(distDir, { recursive: true });
+
+    // Every copy into the package goes through the contamination filter.
+    const copyToDist = (src, dest, options = {}) => {
+      const safeSrc = toSafePath(src);
+      const safeDest = toSafePath(dest, distDir);
+      const distPrefix = path.relative(distDir, safeDest).split(path.sep).join('/');
+      fs.copySync(safeSrc, safeDest, { ...options, filter: createDistCopyFilter(safeSrc, distPrefix) });
+    };
+
+    console.log(`Step 4.0: Creating clean database baseline...`);
+    const cleanDatabase = await createCleanDatabase(frontend);
+    console.log(`Clean database sha256: ${cleanDatabase.sha256}`);
 
     console.log(`Step 4.1: Copying thirdparty dependencies...`);
     fs.mkdirSync(path.join(distDir, 'thirdparty'), { recursive: true });
@@ -1058,13 +1138,13 @@ export async function createDistPackage(persona, force = false) {
             timeout: 60000,
           });
           if ((robocopyResult.status || 0) >= 8) {
-            fs.copySync(sourceNodeDir, targetNodeDir);
+            copyToDist(sourceNodeDir, targetNodeDir);
           }
         } catch (_) {
-          fs.copySync(sourceNodeDir, targetNodeDir);
+          copyToDist(sourceNodeDir, targetNodeDir);
         }
       } else {
-        fs.copySync(sourceNodeDir, targetNodeDir);
+        copyToDist(sourceNodeDir, targetNodeDir);
       }
     } else {
       fs.mkdirSync(path.join(distDir, 'thirdparty', 'node'), { recursive: true });
@@ -1072,14 +1152,14 @@ export async function createDistPackage(persona, force = false) {
 
     const sourceJqDir = path.join(root, 'thirdparty', 'jq');
     if (fs.existsSync(sourceJqDir)) {
-      fs.copySync(sourceJqDir, path.join(distDir, 'thirdparty', 'jq'));
+      copyToDist(sourceJqDir, path.join(distDir, 'thirdparty', 'jq'));
     } else {
       fs.mkdirSync(path.join(distDir, 'thirdparty', 'jq'), { recursive: true });
     }
 
     const sourceOllamaDir = path.join(root, 'thirdparty', 'ollama');
     if (fs.existsSync(sourceOllamaDir)) {
-      fs.copySync(sourceOllamaDir, path.join(distDir, 'thirdparty', 'ollama'));
+      copyToDist(sourceOllamaDir, path.join(distDir, 'thirdparty', 'ollama'));
     } else {
       fs.mkdirSync(path.join(distDir, 'thirdparty', 'ollama'), { recursive: true });
     }
@@ -1107,7 +1187,7 @@ export async function createDistPackage(persona, force = false) {
     if (!fs.existsSync(personaStandaloneDir)) {
       throw new Error(`Standalone directory for persona '${safePersona}' not found at ${personaStandaloneDir}`);
     }
-    fs.copySync(
+    copyToDist(
       personaStandaloneDir,
       path.join(distNextDir, 'standalone', `next-${safePersona.toLowerCase()}`),
       { dereference: true }
@@ -1122,18 +1202,20 @@ export async function createDistPackage(persona, force = false) {
         fs.statSync(entryPath).isDirectory()
       ) continue;
       if (entry === `next-${safePersona.toLowerCase()}`) continue;
-      fs.copySync(entryPath, path.join(distNextDir, 'standalone', entry)),
-      { dereference: true }
+      copyToDist(entryPath, path.join(distNextDir, 'standalone', entry));
     }
 
     const staticDir = path.join(nextPersonaDir, 'static');
     if (fs.existsSync(staticDir)) {
-      fs.copySync(
+      copyToDist(
         staticDir,
         path.join(distNextDir, 'standalone', `next-${safePersona.toLowerCase()}`, 'static')
-      ),
-      { dereference: true }
+      );
     }
+
+    writeSanitizedRuntimeFiles(
+      path.join(distNextDir, 'standalone'), safePersona.toLowerCase(), frontend, cleanDatabase
+    );
 
     const scriptsToInclude = [
       'setup.sh', 'install.sh', 'run.sh', 'stop.sh', 'uninstall.sh',
@@ -1201,13 +1283,13 @@ export async function createDistPackage(persona, force = false) {
 
         console.log(`Step 8.4: Creating scripts directory for ${otherPersona} persona...`);
         fs.mkdirSync(path.join(personaDir, 'scripts'), { recursive: true });
-        fs.copySync(__dirname, path.join(personaDir, 'scripts'));
+        copyToDist(__dirname, path.join(personaDir, 'scripts'));
 
         console.log(`Step 8.5: Creating backend directory for ${otherPersona} persona...`);
         const backendDest = path.join(personaDir, 'backend');
         fs.mkdirSync(backendDest, { recursive: true });
         if (isSafeRelativePath(backendDest)) {
-          fs.copySync(
+          copyToDist(
             fileURLToPath(new URL(`file://${path.resolve(backend)}`)),
             fileURLToPath(new URL(`file://${path.resolve(backendDest)}`))
           );
@@ -1235,7 +1317,7 @@ export async function createDistPackage(persona, force = false) {
               `next-${otherPersona.toLowerCase()}`
             );
             if (fs.existsSync(sourcePersonaStandaloneDir)) {
-              fs.copySync(
+              copyToDist(
                 sourcePersonaStandaloneDir,
                 path.join(personaNextDir, 'standalone', `next-${otherPersona.toLowerCase()}`),
                 { dereference: true }
@@ -1249,23 +1331,23 @@ export async function createDistPackage(persona, force = false) {
                   fs.statSync(entryPath).isDirectory()
                 ) continue;
                 if (entry === `next-${otherPersona.toLowerCase()}`) continue;
-                fs.copySync(entryPath, path.join(personaNextDir, 'standalone', entry)),
-                { dereference: true }
+                copyToDist(entryPath, path.join(personaNextDir, 'standalone', entry));
               }
             } else {
               console.warn(`Standalone dir for '${otherPersona}' not found, copying full standalone`);
-              fs.copySync(sourceStandaloneDir, path.join(personaNextDir, 'standalone')),
-               { dereference: true }
+              copyToDist(sourceStandaloneDir, path.join(personaNextDir, 'standalone'));
             }
           }
           const sourceStaticDir = path.join(sourceNextPersonaDir, 'static');
           if (fs.existsSync(sourceStaticDir)) {
-            fs.copySync(
+            copyToDist(
               sourceStaticDir,
               path.join(personaNextDir, 'standalone', `next-${otherPersona.toLowerCase()}`, 'static')
-            ),
-             { dereference: true }
+            );
           }
+          writeSanitizedRuntimeFiles(
+            path.join(personaNextDir, 'standalone'), otherPersona.toLowerCase(), frontend, cleanDatabase
+          );
         } else {
           console.warn(`No Next.js build found for ${otherPersona} at ${sourceNextPersonaDir}`);
         }
@@ -1372,8 +1454,8 @@ export async function createDistPackage(persona, force = false) {
     }
 
     console.log(`Step 10: Copying backend, scripts and configuration files...`);
-    fs.copySync(backend, path.join(distDir, 'backend'));
-    fs.copySync(__dirname, path.join(distDir, 'scripts'));
+    copyToDist(backend, path.join(distDir, 'backend'));
+    copyToDist(__dirname, path.join(distDir, 'scripts'));
 
     for (const script of scriptsToInclude) {
       const sourcePath = path.join(root, script);
@@ -1440,12 +1522,43 @@ export async function createDistPackage(persona, force = false) {
       }
     }
 
+    console.log(`Step 11.1: Verifying package contents for secrets and private data...`);
+    const verification = verifyDistDirectory(distDir, {
+      allowedDatabaseSha256: [cleanDatabase.sha256],
+      knownSecrets: collectKnownSecrets(defaultEnvFiles(root)),
+    });
+    if (!verification.ok) {
+      for (const violation of verification.violations) {
+        console.error(`VIOLATION ${violation.reason}: ${violation.path}`);
+      }
+      // A leftover directory with .version would be picked up by install scripts.
+      fs.removeSync(distDir);
+      throw new Error(
+        `Package verification failed with ${verification.violations.length} violation(s); package removed.`
+      );
+    }
+    console.log(`Verified ${verification.filesScanned} files: no violations.`);
+
+    console.log(`Step 11.2: Writing ${MANIFEST_NAME}...`);
+    const manifest = writeManifest(distDir);
+    console.log(`Manifest lists ${manifest.files.length} files.`);
+
     console.log(`Step 12: Creating zip archive...`);
-    await createZipArchive(distDir, zipFile);
+    const archiveFiles = await createZipArchive(distDir, zipFile);
+    const archiveCheck = compareArchiveToManifest(archiveFiles, manifest, path.basename(distDir));
+    if (!archiveCheck.ok) {
+      for (const name of archiveCheck.unexpected) console.error(`VIOLATION archive-member-not-in-manifest: ${name}`);
+      for (const name of archiveCheck.missing) console.error(`VIOLATION manifest-file-missing-from-archive: ${name}`);
+      fs.removeSync(zipFile);
+      fs.removeSync(distDir);
+      throw new Error('Archive contents do not match the verified manifest; package removed.');
+    }
+    const { checksumFile, digest } = writeArchiveChecksum(zipFile);
 
     console.log(`Successfully created distribution package for persona: ${safePersona}`);
     console.log(`Distribution directory: ${distDir}`);
     console.log(`Zip file: ${zipFile}`);
+    console.log(`Zip sha256: ${digest} (${checksumFile})`);
 
     return { success: true, distDir, zipFile };
   } catch (error) {
@@ -1458,9 +1571,13 @@ async function createZipArchive(sourceDir, outputZip) {
   return new Promise((resolve, reject) => {
     const output = fs.createWriteStream(outputZip);
     const archive = archiver('zip', { zlib: { level: 9 } });
+    const memberNames = [];
     output.on('close', () => {
       console.log(`Archive created: ${outputZip} (${archive.pointer()} bytes)`);
-      resolve();
+      resolve(memberNames);
+    });
+    archive.on('entry', (entry) => {
+      if (entry.type !== 'directory') memberNames.push(entry.name);
     });
     archive.on('error', (err) => reject(err));
     const dirName = path.basename(sourceDir);
@@ -1468,6 +1585,43 @@ async function createZipArchive(sourceDir, outputZip) {
     archive.directory(sourceDir, dirName);
     archive.finalize();
   });
+}
+
+// Runs the project migrations against an empty database so no developer data ships in the package.
+async function createCleanDatabase(frontendDir) {
+  const workDir = toSafePath(path.join(frontendDir, '.dist-clean-db'));
+  fs.removeSync(workDir);
+  fs.mkdirSync(workDir, { recursive: true });
+  try {
+    await spawnCommand(npmCommand, ['run', 'migrate', '--no-progress', '--no-color'], {
+      cwd: frontendDir,
+      env: {
+        DATABASE_URL: 'file:./.dist-clean-db/database.db',
+        PAYLOAD_SECRET: randomBytes(32).toString('base64'),
+      },
+    });
+    const databaseFile = path.join(workDir, 'database.db');
+    if (!fs.existsSync(databaseFile) || fs.statSync(databaseFile).size === 0) {
+      throw new Error('Database migration did not produce a database file');
+    }
+    return { data: fs.readFileSync(databaseFile), sha256: sha256File(databaseFile) };
+  } finally {
+    fs.removeSync(workDir);
+  }
+}
+
+// Replaces developer-specific .env and database.db traced into the Next.js standalone output.
+function writeSanitizedRuntimeFiles(standaloneDir, personaName, frontendDir, cleanDatabase) {
+  const templatePath = path.join(frontendDir, '.env.template');
+  if (!fs.existsSync(templatePath)) {
+    throw new Error(`Missing ${templatePath}; cannot create a sanitized runtime .env`);
+  }
+  const envContent = fs
+    .readFileSync(templatePath, 'utf8')
+    .replace(/^PERSONA=.*$/m, `PERSONA=${personaName}`);
+  fs.mkdirSync(standaloneDir, { recursive: true });
+  fs.writeFileSync(path.join(standaloneDir, '.env'), envContent, { mode: 0o600 });
+  fs.writeFileSync(path.join(standaloneDir, 'database.db'), cleanDatabase.data);
 }
 
 export async function setupBackend(force = false) {
