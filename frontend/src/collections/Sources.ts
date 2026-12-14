@@ -4,14 +4,18 @@
 import { errorResponse, successResponse } from '@/lib/api-response'
 import { NextResponse } from 'next/server'
 import type { CollectionConfig } from 'payload'
-import { fileUploadHandler } from '@/lib/handler/file-upload-handler'
+import { fileUploadHandler, UploadValidationError } from '@/lib/handler/file-upload-handler'
 
 export const Sources: CollectionConfig = {
   slug: 'sources',
   upload: {
     staticDir: 'data/sources',
+    // T9 mitigation: only the types the extraction pipeline can process (audio is not wired up).
+    mimeTypes: ['application/pdf', 'text/plain', 'text/markdown'],
   },
   access: {
+    // Sources are created only via the validated /upload endpoint (local API bypasses access control).
+    create: () => false,
     read: () => true,
     delete: () => true,
     update: () => true,
@@ -114,6 +118,13 @@ export const Sources: CollectionConfig = {
           return NextResponse.json(result, { status: 201 })
         } catch (error) {
           console.log('error:', error)
+          if (error instanceof UploadValidationError) {
+            return errorResponse(
+              error.message,
+              { code: 'VALIDATION_ERROR', message: error.message },
+              error.status,
+            )
+          }
           if (error instanceof Error) {
             return errorResponse(
               'Internal Server Error',

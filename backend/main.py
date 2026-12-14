@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from fastapi import BackgroundTasks, FastAPI, HTTPException, File, UploadFile
 from pydantic import BaseModel
-import fitz  # PyMuPDF
 from pathlib import Path
 import os
 import re
@@ -13,14 +12,15 @@ from generate_image_embedding import generate_image_embedding
 from fastapi.responses import FileResponse, JSONResponse
 from generate_pptx import create_pptx
 from generate_pptx import create_pptx
+from upload_security.pdf_sandbox import extract_pdf_in_sandbox
 from starlette.background import BackgroundTask
 import tempfile
-import imagehash
 from PIL import Image
-import io
 import uuid
 from typing import Dict
 import json
+import re
+import time
 
 # Maximum accepted request body size, in bytes (T11: oversized content).
 MAX_REQUEST_BODY_BYTES = int(os.environ.get("MAX_REQUEST_BODY_BYTES", 50 * 1024 * 1024))
@@ -77,113 +77,294 @@ BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = BASE_DIR / "images"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
+# --- T9 mitigation: upload size/type/page/dimension/time/quota limits ---
+# All limits are env-tunable so deployments can adjust without code changes.
+MAX_UPLOAD_BYTES = int(os.environ.get("UCET_MAX_UPLOAD_BYTES", 50 * 1024 * 1024))
+MAX_PDF_PAGES = int(os.environ.get("UCET_MAX_PDF_PAGES", 500))
+MAX_IMAGE_PIXELS = int(os.environ.get("UCET_MAX_IMAGE_PIXELS", 40_000_000))
+MAX_PROCESSING_SECONDS = int(os.environ.get("UCET_MAX_PROCESSING_SECONDS", 300))
+RESULT_RETENTION_SECONDS = int(os.environ.get("UCET_RESULT_RETENTION_SECONDS", 3600))
+UPLOAD_DIR_QUOTA_BYTES = int(os.environ.get("UCET_UPLOAD_DIR_QUOTA_BYTES", 500 * 1024 * 1024))
+# Disabled (0) by default: RLIMIT_AS caps virtual address space, which NumPy/
+# BLAS (used by imagehash) can reserve far beyond actual physical usage,
+# causing spurious allocation failures unrelated to any real attack. Prefer an
+# OS-level cgroup/container RSS limit for robust memory quotas; set this only
+# if you've verified it against your deployment's BLAS/threading behavior.
+PARSER_MEMORY_LIMIT_BYTES = int(os.environ.get("UCET_PARSER_MEMORY_LIMIT_BYTES", 0))
+# Disabled (0) by default: RLIMIT_CPU counts CPU-seconds summed across all of a
+# process's threads, so multi-threaded BLAS (used by imagehash/numpy) can trip
+# it well before the wall-clock deadline below is reached. The wall-clock
+# proc.join(timeout)+terminate/kill in _extract_pdf_in_sandbox is the primary,
+# thread-count-independent enforcement; set this only as additional defense-in-
+# depth once verified against your deployment's BLAS threading behavior.
+PARSER_CPU_SECONDS_LIMIT = int(os.environ.get("UCET_PARSER_CPU_SECONDS_LIMIT", 0))
+PDF_MAGIC_BYTES = b"%PDF-"
+UPLOAD_CHUNK_BYTES = 1024 * 1024
+JOB_ID_PATTERN = re.compile(r"^[0-9a-fA-F-]{36}$")
+
+# Applies to every PIL.Image user in this process (generate_caption,
+# generate_image_embedding) since they import the same PIL.Image module object.
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+# Dedicated directory (not the shared OS temp dir) so quota checks and TTL
+# cleanup only ever touch files this service itself created.
+UPLOAD_TMP_DIR = Path(tempfile.gettempdir()) / "ucet_uploads"
+UPLOAD_TMP_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _cleanup_stale_upload_files():
+    """Best-effort removal of upload/result artifacts past their retention window."""
+    now = time.time()
+    try:
+        for entry in UPLOAD_TMP_DIR.iterdir():
+            try:
+                if now - entry.stat().st_mtime > RESULT_RETENTION_SECONDS:
+                    entry.unlink(missing_ok=True)
+            except OSError:
+                continue
+    except OSError as e:
+        print(f"Warning: Failed to scan upload directory for cleanup: {e}")
+
+
+def _upload_dir_size_bytes() -> int:
+    total = 0
+    try:
+        for entry in UPLOAD_TMP_DIR.iterdir():
+            try:
+                total += entry.stat().st_size
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return total
+
+
+def _extract_pdf_in_sandbox(pdf_path: str) -> Dict:
+    return extract_pdf_in_sandbox(
+        pdf_path,
+        max_pages=MAX_PDF_PAGES,
+        max_image_pixels=MAX_IMAGE_PIXELS,
+        max_seconds=MAX_PROCESSING_SECONDS,
+        cpu_seconds_limit=PARSER_CPU_SECONDS_LIMIT,
+        memory_limit_bytes=PARSER_MEMORY_LIMIT_BYTES,
+    )
+
 
 def process_pdf_to_file(job_id: str, pdf_path: str, filename: str):
+    result_path = UPLOAD_TMP_DIR / f"{job_id}.json"
     try:
         print(f"Processing job {job_id}")
-        pdf_file = fitz.open(str(pdf_path))
+        extracted = _extract_pdf_in_sandbox(pdf_path)
+
         image_data = []
-        image_order = 1
-        seen_hashes = set()
-        extracted_text = []
+        for raw_image in extracted["images"]:
+            image_bytes = bytes.fromhex(raw_image["image_bytes"])
+            try:
+                caption = generate_dynamic_caption(image_bytes)
+                if caption is not None:
+                    embedding = generate_image_embedding(image_bytes)
+                    image_data.append(
+                        {
+                            "filename": raw_image["filename"],
+                            "embedding": embedding,
+                            "order": len(image_data) + 1,
+                            "image_bytes": raw_image["image_bytes"],
+                        }
+                    )
+            except Exception as e:
+                print(f"Error processing image {raw_image['filename']}: {e}")
 
-        for page_index in range(len(pdf_file)):
-            page = pdf_file.load_page(page_index)
-            extracted_text.append(page.get_text())
-
-            # Extract images from the page
-            image_list = page.get_images(full=True)
-            for image_index, img in enumerate(image_list, start=1):
-                xref = img[0]
-                base_image = pdf_file.extract_image(xref)
-                image_bytes = base_image["image"]
-                image_ext = base_image["ext"]
-
-                # Compute perceptual hash
-                pil_img = Image.open(io.BytesIO(image_bytes))
-                phash = str(imagehash.phash(pil_img))
-                if phash in seen_hashes:
-                    print(f"DEBUG: Skipping duplicate/similar image (hash: {phash})")
-                    continue
-                seen_hashes.add(phash)
-
-                image_name = f"image{page_index+1}_{image_index}.{image_ext}"
-
-                # Generate caption and embedding for the image
-                try:
-                    caption = generate_dynamic_caption(image_bytes)
-                    if caption is not None:
-                        embedding = generate_image_embedding(image_bytes)
-                        image_data.append(
-                            {
-                                "filename": image_name,
-                                "embedding": embedding,
-                                "order": image_order,
-                                "image_bytes": image_bytes.hex(),
-                            }
-                        )
-                        image_order += 1
-                except Exception as e:
-                    print(f"Error processing image {image_name}: {e}")
-
-        # Prepare the response data
         response_data = {
             "name": filename,
             "details": f"Extracted {len(image_data)} images from the PDF.",
             "images": image_data,
-            "text": extracted_text,
+            "text": extracted["text"],
         }
-
-        temp_dir = tempfile.gettempdir()
-        result_path = os.path.join(temp_dir, f"{job_id}.json")
-        with open(result_path, "w") as f:
-            json.dump(response_data, f)
-
+    except TimeoutError as e:
+        print(f"Job {job_id} timed out: {e}")
+        response_data = {"name": filename, "details": str(e), "images": [], "text": [], "error": True}
     except Exception as e:
         print(f"Error in processing pdf job_id: {job_id}: {e}")
+        response_data = {
+            "name": filename,
+            "details": "Failed to process the uploaded file.",
+            "images": [],
+            "text": [],
+            "error": True,
+        }
 
-    finally:
+    # Write-then-rename so /result never reads a partially written file.
+    partial_path = UPLOAD_TMP_DIR / f"{job_id}.json.part"
+    try:
+        with open(partial_path, "w") as f:
+            json.dump(response_data, f)
+        os.replace(partial_path, result_path)
+    except OSError as e:
+        print(f"Warning: Failed to write result for job {job_id}: {e}")
+        partial_path.unlink(missing_ok=True)
+
+    try:
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+    except Exception as cleanup_err:
+        print(f"Warning: Failed to remove temporary PDF {pdf_path}: {cleanup_err}")
+
+
+class _UploadTooLarge(Exception):
+    pass
+
+
+class UploadSizeLimitMiddleware:
+    """Rejects oversized /upload bodies before Starlette's multipart parser spools
+    them to disk. Checks the declared Content-Length first, then counts the bytes
+    actually received so chunked requests (no Content-Length) can't bypass it."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] != "POST" or scope["path"] != "/upload":
+            await self.app(scope, receive, send)
+            return
+
+        body = json.dumps(
+            {"detail": f"File exceeds the maximum allowed size of {MAX_UPLOAD_BYTES} bytes."}
+        ).encode()
+
+        async def send_too_large():
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 413,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode()),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+
+        for name, value in scope["headers"]:
+            if name == b"content-length":
+                try:
+                    if int(value) > MAX_UPLOAD_BYTES:
+                        await send_too_large()
+                        return
+                except ValueError:
+                    pass
+                break
+
+        received = 0
+        exceeded = False
+        responded = False
+
+        async def limited_receive():
+            nonlocal received, exceeded
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > MAX_UPLOAD_BYTES:
+                    exceeded = True
+                    raise _UploadTooLarge()
+            return message
+
+        async def limited_send(message):
+            nonlocal responded
+            if exceeded:
+                # The app's own error response (FastAPI turns the aborted parse into a 400) is replaced.
+                if not responded:
+                    responded = True
+                    await send_too_large()
+                return
+            await send(message)
+
         try:
-            if os.path.exists(pdf_path):
-                os.remove(pdf_path)
-        except Exception as cleanup_err:
-            print(f"Warning: Failed to remove temporary PDF {pdf_path}: {cleanup_err}")
+            await self.app(scope, limited_receive, limited_send)
+        except _UploadTooLarge:
+            if not responded:
+                await send_too_large()
+        except Exception:
+            if exceeded and not responded:
+                await send_too_large()
+            else:
+                raise
+
+
+app.add_middleware(UploadSizeLimitMiddleware)
 
 
 @app.post("/upload")
 async def upload_file(
     file: UploadFile = File(...), background_tasks: BackgroundTasks = None
 ):
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=415, detail="Only PDF files are accepted.")
+
+    _cleanup_stale_upload_files()
+    if _upload_dir_size_bytes() >= UPLOAD_DIR_QUOTA_BYTES:
+        raise HTTPException(
+            status_code=503,
+            detail="Server is temporarily out of upload capacity. Please try again later.",
+        )
+
+    job_id = str(uuid.uuid4())
+    tmp_path = UPLOAD_TMP_DIR / f"{job_id}.pdf"
+
     try:
-        # Generate job ID
-        job_id = str(uuid.uuid4())
-        tmp_dir = tempfile.gettempdir()
-        tmp_path = os.path.join(tmp_dir, f"{job_id}_{file.filename}")
-
-        # Save uploaded file to /tmp
+        total_bytes = 0
+        header = b""
         with open(tmp_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+            while True:
+                chunk = await file.read(UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File exceeds the maximum allowed size of {MAX_UPLOAD_BYTES} bytes.",
+                    )
+                if len(header) < len(PDF_MAGIC_BYTES):
+                    header += chunk[: len(PDF_MAGIC_BYTES) - len(header)]
+                buffer.write(chunk)
 
-        # Schedule background PDF processing
-        background_tasks.add_task(process_pdf_to_file, job_id, tmp_path, file.filename)
-
-        return {"jobID": job_id}
+        if not header.startswith(PDF_MAGIC_BYTES):
+            raise HTTPException(status_code=415, detail="File does not have a valid PDF signature.")
+    except HTTPException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error uploading file: {e}")
+        tmp_path.unlink(missing_ok=True)
+        print(f"Error uploading file for job {job_id}: {e}")
+        raise HTTPException(status_code=500, detail="Error uploading file.")
+
+    # Schedule background PDF processing
+    background_tasks.add_task(process_pdf_to_file, job_id, str(tmp_path), file.filename)
+
+    return {"jobID": job_id}
 
 
 @app.get("/result/{job_id}")
 def get_result(job_id: str):
-    temp_dir = tempfile.gettempdir()
-    result_path = os.path.join(temp_dir, f"{job_id}.json")
-    if not os.path.exists(result_path):
+    if not JOB_ID_PATTERN.match(job_id):
+        raise HTTPException(status_code=400, detail="Invalid job ID.")
+
+    result_path = UPLOAD_TMP_DIR / f"{job_id}.json"
+    if not result_path.exists():
         return JSONResponse(
             status_code=202, content={"message": "PDF processing not complete yet."}
         )
 
     with open(result_path, "r") as f:
         result = json.load(f)
-        return result
+
+    # One-shot: the frontend only ever reads a completed result once.
+    try:
+        result_path.unlink()
+    except OSError as e:
+        print(f"Warning: Failed to remove result file for job {job_id}: {e}")
+
+    return result
 
 
 class PPTXRequest(BaseModel):

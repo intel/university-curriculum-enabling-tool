@@ -7,8 +7,22 @@ export const Media: CollectionConfig = {
   slug: 'media',
   upload: {
     staticDir: 'data/media',
+    // T9 mitigation: only the image formats the embedding pipeline actually produces.
+    mimeTypes: [
+      'image/jpeg',
+      'image/png',
+      'image/webp',
+      'image/gif',
+      'image/tiff',
+      'image/svg+xml',
+      'image/avif',
+      'image/bmp',
+      'image/heif',
+    ],
   },
   access: {
+    // Media is created only by the upload handler (local API bypasses access control).
+    create: () => false,
     read: () => true,
     delete: () => true,
     update: () => true,
