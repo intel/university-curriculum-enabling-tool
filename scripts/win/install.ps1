@@ -574,9 +574,7 @@ if ($IsDistPackage -eq $false) {
         Set-Location $ProjectRoot
         # ────────────────────────────────────────────────────────────────────
  
-        Write-Host "Building the application for persona: $Persona..."
-        & $NodeBin (Join-Path $ProjectRoot "scripts\utils.mjs") "build" $Persona $ForceFlag
- 
+        # create-package performs its own clean build.
         Write-Host "Creating distribution package for persona: $Persona..."
         & $NodeBin (Join-Path $ProjectRoot "scripts\utils.mjs") "create-package" $Persona $ForceFlag
  
