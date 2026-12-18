@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { NextResponse, type NextRequest } from 'next/server'
+import { publicError } from '@/lib/logging/redact'
 import { normalizeLanguage, type Lang } from '@/lib/utils/lang'
 import { generateAssessmentPDF, type PdfGenerationOptions } from '@/lib/assessment/pdf'
 
@@ -63,9 +64,8 @@ export async function POST(request: NextRequest) {
     return response
   } catch (error) {
     console.error('Error in PDF generation endpoint:', error)
-    const errorMessage = error instanceof Error ? error.message : 'Unknown error occurred'
     return NextResponse.json(
-      { error: 'Failed to generate PDF document: ' + errorMessage },
+      publicError('assessment-pdf', error, 'Failed to generate PDF document'),
       { status: 500 },
     )
   }

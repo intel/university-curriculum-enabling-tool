@@ -70,6 +70,7 @@ import {
 } from '@tanstack/react-table'
 import { useRouter } from 'next/navigation'
 import type { OllamaModel } from '@/lib/types/ollama-model'
+import { formatApiError } from '@/lib/utils/api-error'
 
 export default function ModelPage() {
   const { activePersona } = usePersonaStore()
@@ -90,6 +91,9 @@ export default function ModelPage() {
           if (data.success && data.provider) {
             setAiService(data.provider.providerName)
           }
+        } else {
+          const body = await response.json().catch(() => null)
+          console.error(formatApiError(body, 'Failed to fetch provider info'))
         }
       } catch (error) {
         console.error('Failed to fetch provider info:', error)

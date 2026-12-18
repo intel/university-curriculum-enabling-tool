@@ -1,5 +1,14 @@
 # Copyright (C) 2025 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
+from log_security import (
+    configure_logging,
+    install_stream_redaction,
+    new_error_id,
+)
+
+install_stream_redaction()
+logger = configure_logging("ucet.backend")
+
 from fastapi import BackgroundTasks, FastAPI, HTTPException, File, UploadFile
 from pydantic import BaseModel
 from pathlib import Path
@@ -123,7 +132,7 @@ def _cleanup_stale_upload_files():
             except OSError:
                 continue
     except OSError as e:
-        print(f"Warning: Failed to scan upload directory for cleanup: {e}")
+        logger.warning("Failed to scan upload directory for cleanup: %s", type(e).__name__)
 
 
 def _upload_dir_size_bytes() -> int:
@@ -153,7 +162,7 @@ def _extract_pdf_in_sandbox(pdf_path: str) -> Dict:
 def process_pdf_to_file(job_id: str, pdf_path: str, filename: str):
     result_path = UPLOAD_TMP_DIR / f"{job_id}.json"
     try:
-        print(f"Processing job {job_id}")
+        logger.info("Processing job %s", job_id)
         extracted = _extract_pdf_in_sandbox(pdf_path)
 
         image_data = []
@@ -172,7 +181,12 @@ def process_pdf_to_file(job_id: str, pdf_path: str, filename: str):
                         }
                     )
             except Exception as e:
-                print(f"Error processing image {raw_image['filename']}: {e}")
+                logger.error(
+                    "Error processing image %s in job %s: %s",
+                    raw_image["filename"],
+                    job_id,
+                    type(e).__name__,
+                )
 
         response_data = {
             "name": filename,
@@ -181,10 +195,10 @@ def process_pdf_to_file(job_id: str, pdf_path: str, filename: str):
             "text": extracted["text"],
         }
     except TimeoutError as e:
-        print(f"Job {job_id} timed out: {e}")
+        logger.warning("Job %s timed out", job_id)
         response_data = {"name": filename, "details": str(e), "images": [], "text": [], "error": True}
-    except Exception as e:
-        print(f"Error in processing pdf job_id: {job_id}: {e}")
+    except Exception:
+        logger.error("Error in processing pdf job_id %s", job_id, exc_info=True)
         response_data = {
             "name": filename,
             "details": "Failed to process the uploaded file.",
@@ -200,14 +214,16 @@ def process_pdf_to_file(job_id: str, pdf_path: str, filename: str):
             json.dump(response_data, f)
         os.replace(partial_path, result_path)
     except OSError as e:
-        print(f"Warning: Failed to write result for job {job_id}: {e}")
+        logger.warning("Failed to write result for job %s: %s", job_id, type(e).__name__)
         partial_path.unlink(missing_ok=True)
 
     try:
         if os.path.exists(pdf_path):
             os.remove(pdf_path)
     except Exception as cleanup_err:
-        print(f"Warning: Failed to remove temporary PDF {pdf_path}: {cleanup_err}")
+        logger.warning(
+            "Failed to remove temporary PDF for job %s: %s", job_id, type(cleanup_err).__name__
+        )
 
 
 class _UploadTooLarge(Exception):
@@ -333,10 +349,13 @@ async def upload_file(
     except HTTPException:
         tmp_path.unlink(missing_ok=True)
         raise
-    except Exception as e:
+    except Exception:
         tmp_path.unlink(missing_ok=True)
-        print(f"Error uploading file for job {job_id}: {e}")
-        raise HTTPException(status_code=500, detail="Error uploading file.")
+        error_id = new_error_id()
+        logger.error("Upload failed [%s]", error_id, exc_info=True)
+        return JSONResponse(
+            status_code=500, content={"detail": "Error uploading file.", "errorId": error_id}
+        )
 
     # Schedule background PDF processing
     background_tasks.add_task(process_pdf_to_file, job_id, str(tmp_path), file.filename)
@@ -362,7 +381,7 @@ def get_result(job_id: str):
     try:
         result_path.unlink()
     except OSError as e:
-        print(f"Warning: Failed to remove result file for job {job_id}: {e}")
+        logger.warning("Failed to remove result file for job %s: %s", job_id, type(e).__name__)
 
     return result
 
@@ -501,14 +520,12 @@ async def generate_pptx(request: PPTXRequest):
         ) as temp_pptx_file:
             temp_pptx_path = temp_pptx_file.name
 
-        print(temp_pptx_path)
-
         # Generate the PPTX file
         lang = (request.language or "en").lower()
         if lang not in ["en", "id"]:
             lang = "en"
         create_pptx(transformed_content, temp_pptx_path, lang)
-        print(f"Temporary PPTX file created at: {temp_pptx_path}")
+        logger.debug("Temporary PPTX file created: %s", os.path.basename(temp_pptx_path))
 
         if not os.path.exists(temp_pptx_path):
             raise HTTPException(status_code=500, detail="Failed to generate PPTX file.")
@@ -517,9 +534,9 @@ async def generate_pptx(request: PPTXRequest):
         async def cleanup_temp_file():
             try:
                 os.remove(temp_pptx_path)
-                print(f"Temporary file {temp_pptx_path} deleted.")
+                logger.debug("Temporary PPTX file deleted")
             except Exception as e:
-                print(f"Error deleting temporary file {temp_pptx_path}: {e}")
+                logger.warning("Error deleting temporary PPTX file: %s", type(e).__name__)
 
         # Serve the PPTX file as a response
         return FileResponse(
@@ -529,11 +546,15 @@ async def generate_pptx(request: PPTXRequest):
             background=BackgroundTask(cleanup_temp_file),
         )
 
-    except Exception as e:
-        print(f"Error generating PPTX: {e}")
-        raise HTTPException(
+    except Exception:
+        error_id = new_error_id()
+        logger.error("PPTX generation failed [%s]", error_id, exc_info=True)
+        return JSONResponse(
             status_code=500,
-            detail=f"An error occurred while generating the PPTX file: {e}",
+            content={
+                "detail": "An error occurred while generating the PPTX file.",
+                "errorId": error_id,
+            },
         )
 
 
@@ -545,5 +566,5 @@ if __name__ == "__main__":
     host = os.environ.get("BACKEND_HOST", "127.0.0.1")
     port = int(os.environ.get("BACKEND_PORT", 8016))
 
-    print(f"Starting backend server on {host}:{port}")
+    logger.info("Starting backend server on %s:%s", host, port)
     uvicorn.run(app, host=host, port=port)

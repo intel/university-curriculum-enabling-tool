@@ -10,6 +10,7 @@ import os from 'os';
 import archiver from 'archiver';
 import { fileURLToPath } from 'url';
 import { resolvePaths } from './path-resolver.mjs';
+import { redactLine } from './log-redact.mjs';
 import { spawnSync } from 'child_process';
 import { createWriteStream } from 'fs';
 import { pipeline } from 'stream/promises';
@@ -519,7 +520,7 @@ function getOllamaEnvironmentVariables(rootDir) {
   ollamaEnvVars.forEach((varName) => {
     const value = readEnvVariable(varName, envVars[varName]);
     if (value !== undefined) {
-      console.log(`Using ${varName}: ${value}`);
+      console.log(redactLine(`Using ${varName}: ${value}`));
       envVars[varName] = value;
     }
   });
@@ -550,7 +551,7 @@ function getOvmsEnvironmentVariables(rootDir) {
   ovmsEnvVars.forEach((varName) => {
     const value = readEnvVariable(varName, envVars[varName]);
     if (value !== undefined) {
-      console.log(`Using ${varName}: ${value}`);
+      console.log(redactLine(`Using ${varName}: ${value}`));
       envVars[varName] = value;
     }
   });

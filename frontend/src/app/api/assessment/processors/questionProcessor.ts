@@ -244,11 +244,8 @@ export async function processQuestion(
     // Return a fallback question with error information
     return {
       question: questionString,
-      correctAnswer: `Unable to generate a model answer due to an error: ${error instanceof Error ? error.message : 'Unknown error'}`,
-      explanation: createDefaultMarkingCriteria(
-        language,
-        error instanceof Error ? error.message : 'Unknown error during criteria generation',
-      ),
+      correctAnswer: 'Unable to generate a model answer due to an internal error.',
+      explanation: createDefaultMarkingCriteria(language, 'Error during criteria generation'),
     }
   }
 }

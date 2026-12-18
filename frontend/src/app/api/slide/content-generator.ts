@@ -816,7 +816,7 @@ export async function generateCourseContent(
     // Return the fallback content with an error message
     return {
       ...fallbackContent,
-      _error: `AI model failed to generate content: ${error instanceof Error ? error.message : String(error)}. Using fallback structure.`,
+      _error: 'AI model failed to generate content. Using fallback structure.',
     }
   }
 }
