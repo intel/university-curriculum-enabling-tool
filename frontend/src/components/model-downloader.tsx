@@ -20,6 +20,7 @@ import { standardSchemaResolver } from '@hookform/resolvers/standard-schema'
 import { throttle } from 'lodash'
 import { Info, Loader2 } from 'lucide-react'
 import type { AIProvider } from '@/lib/providers'
+import { formatApiError } from '@/lib/utils/api-error'
 
 interface ModelDownloaderProps {
   open: boolean
@@ -57,6 +58,9 @@ export function ModelDownloader({ open, onOpenChange }: ModelDownloaderProps) {
           if (data.success && data.provider) {
             setAiService(data.provider.providerName)
           }
+        } else {
+          const body = await response.json().catch(() => null)
+          console.error(formatApiError(body, 'Failed to fetch provider info'))
         }
       } catch (error) {
         console.error('Failed to fetch provider info:', error)
@@ -103,7 +107,8 @@ export function ModelDownloader({ open, onOpenChange }: ModelDownloaderProps) {
       })
 
       if (!response.ok) {
-        throw new Error('Network response was not ok')
+        const errorBody = await response.json().catch(() => null)
+        throw new Error(formatApiError(errorBody, 'Network response was not ok'))
       }
 
       if (!response.body) {
@@ -153,7 +158,7 @@ export function ModelDownloader({ open, onOpenChange }: ModelDownloaderProps) {
             const responseJson = JSON.parse(jsonString)
 
             if (responseJson.error) {
-              throw new Error(responseJson.error)
+              throw new Error(formatApiError(responseJson, 'Download failed'))
             }
 
             if (responseJson.completed !== undefined && responseJson.total !== undefined) {
@@ -180,7 +185,7 @@ export function ModelDownloader({ open, onOpenChange }: ModelDownloaderProps) {
         const responseJson = JSON.parse(buffer.trim())
 
         if (responseJson.error) {
-          throw new Error(responseJson.error)
+          throw new Error(formatApiError(responseJson, 'Download failed'))
         }
 
         if (responseJson.completed !== undefined && responseJson.total !== undefined) {

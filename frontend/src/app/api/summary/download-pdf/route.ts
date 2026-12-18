@@ -6,6 +6,7 @@ import jsPDF from 'jspdf'
 import '@/lib/fonts/DejaVuSans'
 import '@/lib/fonts/DejaVuSans-Bold'
 import { safeImageFetch, SSRFGuardError } from '@/lib/ssrf-guard'
+import { publicError } from '@/lib/logging/redact'
 
 // Helper to fetch image and convert to base64
 async function fetchImageAsBase64(url: string): Promise<string | null> {
@@ -325,10 +326,8 @@ export async function POST(request: NextRequest) {
     })
   } catch (error: unknown) {
     console.error('Error generating PDF:', error)
-    const errorMessage = error instanceof Error ? error.message : 'Unknown error occurred'
-    return NextResponse.json(
-      { error: 'Failed to generate PDF document: ' + errorMessage },
-      { status: 500 },
-    )
+    return NextResponse.json(publicError('summary-pdf', error, 'Failed to generate PDF document'), {
+      status: 500,
+    })
   }
 }

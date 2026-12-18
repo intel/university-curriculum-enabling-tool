@@ -4,6 +4,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getLLMUrl } from '@/lib/getLLMUrl'
 import { safeFetch } from '@/lib/ssrf-guard'
+import { publicError } from '@/lib/logging/redact'
 import path from 'path'
 import fs from 'fs/promises'
 
@@ -85,13 +86,9 @@ export async function GET() {
     return NextResponse.json({ files: fileDetails }, { status: 200 })
   } catch (error) {
     console.error('Error reading models directory or fetching tags:', error)
-    return NextResponse.json(
-      {
-        error: 'Failed to process request',
-        details: error instanceof Error ? error.message : 'Unknown error',
-      },
-      { status: 500 },
-    )
+    return NextResponse.json(publicError('add_gguf_model', error, 'Failed to process request'), {
+      status: 500,
+    })
   }
 }
 
@@ -205,12 +202,8 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ results }, { status: 200 })
   } catch (error) {
     console.error('Error processing request:', error)
-    return NextResponse.json(
-      {
-        error: 'Failed to process request',
-        details: error instanceof Error ? error.message : 'Unknown error',
-      },
-      { status: 500 },
-    )
+    return NextResponse.json(publicError('add_gguf_model', error, 'Failed to process request'), {
+      status: 500,
+    })
   }
 }

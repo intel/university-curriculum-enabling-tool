@@ -9,6 +9,7 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server'
+import { publicError } from '@/lib/logging/redact'
 import { spawn } from 'child_process'
 import path from 'path'
 import os from 'os'
@@ -358,14 +359,16 @@ export async function POST(request: NextRequest) {
         })
 
         // Handle process errors
-        pythonProcess.on('error', (error) => {
-          console.error('[OVMS Prepare] Process error:', error)
+        pythonProcess.on('error', (error: NodeJS.ErrnoException) => {
+          // Known, safe causes get an actionable message; anything else stays generic (details are in the server log).
+          const message =
+            error.code === 'ENOENT'
+              ? 'Python environment for model preparation was not found. Please run the install script first.'
+              : error.code === 'EACCES'
+                ? 'Permission denied when starting the model preparation process.'
+                : 'Failed to start preparation process'
           safeEnqueue(
-            encoder.encode(
-              JSON.stringify({
-                error: `Failed to start preparation process: ${error.message}`,
-              }) + '\n',
-            ),
+            encoder.encode(JSON.stringify(publicError('ovms-download', error, message)) + '\n'),
           )
           safeClose()
         })
@@ -379,12 +382,12 @@ export async function POST(request: NextRequest) {
       },
     })
   } catch (error) {
-    console.error('Error in OVMS download endpoint:', error)
-    return NextResponse.json(
-      {
-        error: error instanceof Error ? error.message : 'Failed to process request',
-      },
-      { status: 500 },
-    )
+    // A malformed request body is the caller's mistake and safe to describe; everything else is generic.
+    if (error instanceof SyntaxError) {
+      return NextResponse.json({ error: 'Request body must be valid JSON.' }, { status: 400 })
+    }
+    return NextResponse.json(publicError('ovms-download', error, 'Failed to process request'), {
+      status: 500,
+    })
   }
 }

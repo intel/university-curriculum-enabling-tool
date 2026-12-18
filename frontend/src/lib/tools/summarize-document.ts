@@ -31,7 +31,7 @@ export const summarizeDocument = tool({
       .replace(/'/g, '"') // Replace single quotes with double quotes
       .replace(/True/g, 'true') // Replace True with true
     const parsedData = JSON.parse(validJsonString)
-    console.log('parsedData: ', parsedData)
+    console.log('parsed source count:', Array.isArray(parsedData) ? parsedData.length : 0)
 
     const embeddingChunks = await getStoredEmbeddings(parsedData)
     const fullDocument = embeddingChunks

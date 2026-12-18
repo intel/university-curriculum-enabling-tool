@@ -24,12 +24,12 @@ export const retrieveContext = tool({
   }),
   execute: async ({ query, conversationHistory, selectedSources }) => {
     try {
-      console.log('DEBUG: retrieveContext selectedSources:', selectedSources)
+      console.log('DEBUG: retrieveContext selectedSources length:', selectedSources.length)
       const validJsonString = selectedSources
         .replace(/'/g, '"') // Replace single quotes with double quotes
         .replace(/True/g, 'true') // Replace True with true
       const parsedData = JSON.parse(validJsonString)
-      console.log('parsedData: ', parsedData)
+      console.log('parsed source count:', Array.isArray(parsedData) ? parsedData.length : 0)
 
       // Combine the latest query with conversation history for a refined query.
       const refinedQuery = conversationHistory ? `${query}\n${conversationHistory}` : query

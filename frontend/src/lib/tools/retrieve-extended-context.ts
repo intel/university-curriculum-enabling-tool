@@ -25,7 +25,7 @@ export const retrieveExtendedContext = tool({
       .replace(/'/g, '"') // Replace single quotes with double quotes
       .replace(/True/g, 'true') // Replace True with true
     const parsedData = JSON.parse(validJsonString)
-    console.log('parsedData: ', parsedData)
+    console.log('parsed source count:', Array.isArray(parsedData) ? parsedData.length : 0)
 
     // Combine the latest query with conversation history for a refined query.
     const refinedQuery = conversationHistory ? `${query}\n${conversationHistory}` : query

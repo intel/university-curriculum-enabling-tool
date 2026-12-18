@@ -12,12 +12,12 @@ export const analyzeChunks = tool({
     selectedSources: z.string().describe('An array of selected sources.'),
   }),
   execute: async ({ selectedSources }) => {
-    console.log('selectedSources: ', selectedSources)
+    console.log('selectedSources length:', selectedSources.length)
     const validJsonString = selectedSources
       .replace(/'/g, '"') // Replace single quotes with double quotes
       .replace(/True/g, 'true') // Replace True with true
     const parsedData = JSON.parse(validJsonString)
-    console.log('parsedData: ', parsedData)
+    console.log('parsed source count:', Array.isArray(parsedData) ? parsedData.length : 0)
 
     const embeddingChunks = await getStoredEmbeddings(parsedData)
     const numberOfChunks = embeddingChunks.length

@@ -10,6 +10,7 @@ import { Readable } from 'stream'
 import { fileURLToPath } from 'url'
 import { getProviderInfo } from '@/lib/providers'
 import { readJsonWithLimit, RequestTooLargeError } from '@/lib/request-size-guard'
+import { publicError } from '@/lib/logging/redact'
 
 // Inline abbreviation function to avoid "unknown function" taint
 const createSafeAbbreviation = (name: string): string => {
@@ -486,10 +487,7 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: error.message }, { status: 413 })
     }
     return NextResponse.json(
-      {
-        error: 'Failed to export package',
-        details: error instanceof Error ? error.message : String(error),
-      },
+      publicError('programmes-download', error, 'Failed to export package'),
       { status: 500 },
     )
   }

@@ -1,6 +1,7 @@
 # Copyright (C) 2025 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
 import torch
 from PIL import Image, ImageStat, ImageFilter
 import os
@@ -10,6 +11,7 @@ import numpy as np
 from scipy.ndimage import label, find_objects
 
 # Load the model and processor
+logger = logging.getLogger("ucet.backend")
 processor = BlipProcessor.from_pretrained("Salesforce/blip-image-captioning-base", revision="82a37760796d32b1411fe092ab5d4e227313294b")
 model = BlipForConditionalGeneration.from_pretrained("Salesforce/blip-image-captioning-base", revision="82a37760796d32b1411fe092ab5d4e227313294b")
 
@@ -99,16 +101,16 @@ def generate_dynamic_caption(image_bytes: bytes):
     # Check if the image dimensions are too small
     min_width, min_height = 100, 100  # Set your minimum width and height
     if image.width < min_width or image.height < min_height:
-        print(f"DEBUG: Discarding image (bytes): dimensions too small ({image.width}x{image.height})")
+        logger.debug("Discarding image: dimensions too small (%sx%s)", image.width, image.height)
         return None
 
     # Check if the image is unrelated based on its color distribution
     if is_unrelated_image(image):
-        print(f"DEBUG: Discarding image (bytes): unrelated image based on color analysis")
+        logger.debug("Discarding image: unrelated image based on color analysis")
         return None
 
     inputs = processor(images=image, return_tensors="pt")
     out = model.generate(**inputs)
     caption = processor.decode(out[0], skip_special_tokens=True)
-    print(f"DEBUG: Accepting image (bytes): caption '{caption}'")
+    logger.debug("Accepting image: caption length %d", len(caption))
     return caption

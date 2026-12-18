@@ -3,9 +3,12 @@
 
 import { spawn, spawnSync } from 'child_process';
 import fs from 'fs-extra';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
+import { toSafeLogPath } from './log-writer.mjs';
+import { redactLine } from './log-redact.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
@@ -15,10 +18,113 @@ const isWindows  = process.platform === 'win32';
 const STATE_DIR  = path.join(__dirname, '..', '.process-manager');
 const STATE_FILE = path.join(STATE_DIR, 'processes.json');
 const LOG_DIR    = path.join(STATE_DIR, 'logs');
+const LOG_WRITER = path.join(__dirname, 'log-writer.mjs');
+const LOG_RETENTION_DAYS = Number(process.env.UCET_LOG_RETENTION_DAYS) || 14;
+
+// Account name comes from the OS, not the environment; only plain account-name characters pass.
+const ACCOUNT_NAME_RE = /^[A-Za-z0-9 ._-]{1,256}$/;
+
+// Owner-only access (T7): chmod on POSIX, best-effort icacls on Windows.
+let windowsAclApplied = false;
+function restrictToOwner(dir) {
+  if (!isWindows) {
+    try { fs.chmodSync(dir, 0o700); } catch (_) {}
+    return;
+  }
+  if (windowsAclApplied) return;
+  let account = '';
+  try {
+    const username = os.userInfo().username;
+    if (ACCOUNT_NAME_RE.test(username)) account = username;
+  } catch (_) {}
+  if (!account) {
+    windowsAclApplied = true; // warn once
+    console.warn('[ProcessManager] Skipping Windows ACL hardening: account name has unsupported characters');
+    return;
+  }
+  windowsAclApplied = true;
+  // SYSTEM (*S-1-5-18) and Administrators (*S-1-5-32-544) keep access so backup, AV and admin cleanup still work.
+  // coverity[os_cmd_injection] account is allow-list checked above; the other arguments are constants; shell is off
+  spawnSync('icacls', [
+    STATE_DIR, '/inheritance:r',
+    '/grant:r', `${account}:(OI)(CI)F`,
+    '/grant:r', '*S-1-5-18:(OI)(CI)F',
+    '/grant:r', '*S-1-5-32-544:(OI)(CI)F',
+  ], {
+    stdio: 'ignore',
+    shell: false,
+  });
+}
 
 function ensureDirectories() {
-  fs.mkdirSync(STATE_DIR, { recursive: true });
-  fs.mkdirSync(LOG_DIR,   { recursive: true });
+  fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(LOG_DIR,   { recursive: true, mode: 0o700 });
+  restrictToOwner(STATE_DIR);
+  restrictToOwner(LOG_DIR);
+}
+
+const pathKey = (p) => (isWindows ? path.resolve(p).toLowerCase() : path.resolve(p));
+
+// Logs of running services; a writer still holds these open, so deleting one would swallow the output.
+function activeLogFiles(state) {
+  const active = new Set();
+  for (const info of Object.values(state)) {
+    if (!info || !isPidRunning(info.pid)) continue;
+    for (const file of [info.outLog, info.errLog]) {
+      if (typeof file === 'string' && file) active.add(pathKey(file));
+    }
+  }
+  return active;
+}
+
+// Tightens permissions on existing logs and deletes files past the retention window, except in-use logs.
+function pruneLogs(state) {
+  const cutoff = Date.now() - LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  const active = activeLogFiles(state);
+  for (const entry of fs.readdirSync(LOG_DIR)) {
+    const file = path.join(LOG_DIR, entry);
+    try {
+      const stat = fs.statSync(file);
+      if (!stat.isFile()) continue;
+      if (stat.mtimeMs < cutoff && !active.has(pathKey(file))) fs.rmSync(file, { force: true });
+      else if (!isWindows) fs.chmodSync(file, 0o600);
+    } catch (_) {}
+  }
+}
+
+const LOG_FILE_NAME_RE = /^[A-Za-z0-9_-]+\.(?:out|err)\.log$/;
+const LOG_NAME_CHARS = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-';
+
+// Only <LOG_DIR>/<safe-name>.(out|err).log is accepted, using the same check the writer applies so a bad
+// path fails here, before the service starts. Each stream goes through a detached writer that redacts,
+// caps and rotates the file.
+function spawnLogWriter(file) {
+  const name = typeof file === 'string' ? path.basename(file) : '';
+  if (!LOG_FILE_NAME_RE.test(name)) throw new Error('Invalid log file name');
+  toSafeLogPath(file, LOG_DIR); // throws unless the file sits directly in LOG_DIR
+  // The argument is rebuilt from the constant LOG_DIR and allow-listed characters only.
+  let safeName = '';
+  for (const ch of name) safeName += LOG_NAME_CHARS[LOG_NAME_CHARS.indexOf(ch)];
+  const safeFile = path.join(LOG_DIR, safeName);
+  const writer = spawn(process.execPath, [LOG_WRITER, safeFile], {
+    stdio:       ['pipe', 'ignore', 'pipe'],
+    detached:    true,
+    shell:       false,
+    windowsHide: true,
+  });
+  // A dead writer breaks the service's output pipe, so make the cause visible.
+  writer.on('error', (err) => {
+    console.warn(`[ProcessManager] Log writer for '${name}' failed to run: ${err.message}`);
+  });
+  writer.on('exit', (code) => {
+    if (code) console.warn(`[ProcessManager] Log writer for '${name}' exited with code ${code}`);
+  });
+  writer.stderr?.on('data', (data) => {
+    console.warn(`[ProcessManager] Log writer for '${name}': ${redactLine(String(data).trim())}`);
+  });
+  writer.stderr?.unref?.();
+  writer.unref();
+  return writer;
 }
 
 function readState() {
@@ -35,7 +141,8 @@ function readState() {
 
 function writeState(state) {
   ensureDirectories();
-  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf8');
+  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
+  if (!isWindows) fs.chmodSync(STATE_FILE, 0o600);
 }
 
 // ── PID helpers ───────────────────────────────────────────────────────────────
@@ -180,12 +287,14 @@ export function startProcess(options) {
 
     const { out: outLog, err: errLog } = getLogPaths(name);
 
-    let outFd, errFd;
+    let outWriter, errWriter;
     try {
-      outFd = fs.openSync(outLog, 'a');
-      errFd = fs.openSync(errLog, 'a');
+      pruneLogs(state);
+      outWriter = spawnLogWriter(outLog);
+      errWriter = spawnLogWriter(errLog);
     } catch (e) {
-      return resolve({ success: false, error: `Failed to open log files: ${e.message}` });
+      if (outWriter) outWriter.stdin.destroy();
+      return resolve({ success: false, error: `Failed to start log writer: ${e.message}` });
     }
 
     let child;
@@ -193,20 +302,21 @@ export function startProcess(options) {
       child = spawn(executable, spawnArgs, {
         cwd,
         env:         mergedEnv,
-        stdio:       ['ignore', outFd, errFd],
+        stdio:       ['ignore', outWriter.stdin, errWriter.stdin],
         detached:    true,
         shell:       false,
         windowsHide: true,
       });
     } catch (e) {
-      fs.closeSync(outFd);
-      fs.closeSync(errFd);
+      outWriter.stdin.destroy();
+      errWriter.stdin.destroy();
       return resolve({ success: false, error: `Failed to spawn: ${e.message}` });
     }
 
     child.unref();
-    fs.closeSync(outFd);
-    fs.closeSync(errFd);
+    // The child holds its own copy; closing ours lets the writers see EOF when it exits.
+    outWriter.stdin.destroy();
+    errWriter.stdin.destroy();
 
     const pid = child.pid;
     if (!pid) {

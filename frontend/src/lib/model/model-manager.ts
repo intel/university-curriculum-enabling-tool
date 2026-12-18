@@ -3,6 +3,7 @@
 
 import { getProviderInfo } from '@/lib/providers'
 import { safeFetch } from '@/lib/ssrf-guard'
+import { formatApiError } from '@/lib/utils/api-error'
 
 /**
  * Model Manager for AI Providers
@@ -420,7 +421,7 @@ export async function downloadOVMSModel(
       if (onProgress) {
         onProgress({
           status: 'error',
-          message: errorData.error || 'Download failed',
+          message: formatApiError(errorData, 'Download failed'),
           completed: 0,
           total: 100,
           error: errorData.error,

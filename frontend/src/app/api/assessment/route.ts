@@ -14,6 +14,7 @@ import { generateAssessmentMetadata } from './generators/metadataGenerator'
 import { formatUntrustedSourceMaterials } from '@/lib/rag/prompt-safety'
 import { processQuestion } from './processors/questionProcessor'
 import { prepareSourceContent } from './services/sourceContentService'
+import { publicError } from '@/lib/logging/redact'
 
 export const dynamic = 'force-dynamic'
 
@@ -128,14 +129,7 @@ export async function POST(req: Request) {
     // Return the assessment data to the frontend
     return NextResponse.json(assessmentData)
   } catch (error: unknown) {
-    console.error('Error generating assessment:', error instanceof Error ? error.name : 'Unknown')
-    const errorMessage = error instanceof Error ? error.message : 'Unknown error'
-    return NextResponse.json(
-      {
-        error: 'Failed to generate assessment: ' + errorMessage,
-        details: error instanceof Error ? error.stack : 'No stack trace available',
-      },
-      { status: 500 },
-    )
+    const body = publicError('assessment', error, 'Failed to generate assessment.')
+    return NextResponse.json(body, { status: 500 })
   }
 }

@@ -26,7 +26,7 @@ function isSafeEnvVarName(name) {
 function readEnvVariable(varName, defaultValue = '') {
   // 1. process.env takes priority
   if (process.env[varName] !== undefined) {
-    console.log(`Using ${varName} from process.env: ${process.env[varName]}`);
+    console.log(`Using ${varName} from process.env`);
     return process.env[varName];
   }
 
@@ -53,7 +53,7 @@ function readEnvVariable(varName, defaultValue = '') {
         if (key && key.trim() === varName) {
           let value = rest.join('=').trim();
           value = value.replace(/^["'](.*)["']$/, '$1').trim();
-          console.log(`Using ${varName} from .env file: ${value}`);
+          console.log(`Using ${varName} from .env file`);
           return value;
         }
       }
@@ -62,7 +62,7 @@ function readEnvVariable(varName, defaultValue = '') {
     }
   }
 
-  console.log(`Using default value for ${varName}: ${defaultValue}`);
+  console.log(`Using default value for ${varName}`);
   return defaultValue;
 }
 
