@@ -16,7 +16,6 @@ export const LLMConfig: GlobalConfig = {
       async ({ doc }) => {
         console.log('[llm-config] Configuration updated in database:', {
           providerType: doc.providerType,
-          llmURL: doc.llmURL,
         })
       },
     ],

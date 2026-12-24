@@ -5,6 +5,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { getProviderInfo } from '@/lib/providers'
 import { getLLMUrl } from '@/lib/getLLMUrl'
 import { safeFetch } from '@/lib/ssrf-guard'
+import { publicError } from '@/lib/logging/redact'
 import fs from 'fs'
 import path from 'path'
 import os from 'os'
@@ -86,11 +87,7 @@ export async function DELETE(req: NextRequest) {
     }
   } catch (error) {
     console.error('Error deleting model:', error)
-    const errorMessage = error instanceof Error ? error.message : 'Unknown error'
-    return NextResponse.json(
-      { error: 'Internal Server Error', details: errorMessage },
-      { status: 500 },
-    )
+    return NextResponse.json(publicError('model', error, 'Internal Server Error'), { status: 500 })
   }
 }
 
@@ -310,10 +307,8 @@ async function deleteOVMSModel(modelName: string): Promise<NextResponse> {
     )
   } catch (error) {
     console.error('Error deleting OVMS model:', error)
-    const errorMessage = error instanceof Error ? error.message : 'Unknown error'
-    return NextResponse.json(
-      { error: 'Failed to delete OVMS model', details: errorMessage },
-      { status: 500 },
-    )
+    return NextResponse.json(publicError('model-ovms', error, 'Failed to delete OVMS model'), {
+      status: 500,
+    })
   }
 }

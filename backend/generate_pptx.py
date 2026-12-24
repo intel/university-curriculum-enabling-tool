@@ -54,7 +54,7 @@ def main() -> None:  # pragma: no cover - thin glue
         sys.exit(1)
 
     _cli_build(allowed_content[content_key], output_path, language)
-    print(f"PowerPoint presentation saved to {output_path}")
+    print(f"PowerPoint presentation saved to {os.path.basename(output_path)}")
 
 
 def create_pptx(

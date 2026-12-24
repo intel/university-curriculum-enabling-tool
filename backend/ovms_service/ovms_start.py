@@ -22,6 +22,12 @@ from util import (
 import json
 import re
 
+# Appended, not inserted first, so backend modules cannot shadow stdlib or installed packages.
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from log_security import install_stream_redaction  # noqa: E402
+
+install_stream_redaction()
+
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 # Global variable to track the OVMS subprocess for cleanup
@@ -84,9 +90,6 @@ def setup_ovms_environment():
             env["PYTHONPATH"] = fallback
 
         print("[DEBUG]: Windows env var set")
-        print(f"[DEBUG]: PATH={env.get('PATH')}")
-        print(f"[DEBUG]: PYTHONHOME={env.get('PYTHONHOME')}")
-        print(f"[DEBUG]: PYTHONPATH={env.get('PYTHONPATH')}")
     else:
         ovms_exe = "ovms"
         env["LD_LIBRARY_PATH"] = os.path.join(ovms_dir, "lib")

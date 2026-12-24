@@ -90,12 +90,10 @@ export async function POST(req: Request) {
 
     console.log('Data from request:', {
       selectedModel,
-      selectedSources,
+      selectedSourceCount: Array.isArray(selectedSources) ? selectedSources.length : 0,
       difficulty,
       numQuestions,
       questionType,
-      courseInfo,
-      searchKeywords,
     })
 
     const getQuestionTypePrompt = (type: string, difficulty: string, lang: 'en' | 'id') => {

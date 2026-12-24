@@ -93,7 +93,6 @@ export async function generateEmbeddings(
 
   console.log(`DEBUG: generateEmbeddings starting with:`)
   console.log(`  provider: ${providerName}`)
-  console.log(`  baseURL: ${baseURL}`)
   console.log(`  modelName: ${effectiveModelName}`)
   console.log(`  text length: ${text.length}`)
 

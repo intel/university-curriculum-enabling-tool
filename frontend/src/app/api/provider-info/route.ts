@@ -10,6 +10,7 @@
 
 import { NextResponse } from 'next/server'
 import { getProviderInfo } from '@/lib/providers'
+import { publicError } from '@/lib/logging/redact'
 
 export async function GET() {
   try {
@@ -25,7 +26,7 @@ export async function GET() {
     return NextResponse.json(
       {
         success: false,
-        error: error instanceof Error ? error.message : 'Unknown error',
+        ...publicError('provider-info', error, 'Failed to retrieve provider information.'),
       },
       { status: 500 },
     )

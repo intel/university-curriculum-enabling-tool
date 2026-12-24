@@ -8,6 +8,7 @@ import type { ClientSource } from '@/lib/types/client-source'
 import { getExplicitlySelectedSources } from '@/lib/rag/prompt-safety'
 import { normalizeLanguage } from '@/lib/utils/lang'
 import { readJsonWithLimit, RequestTooLargeError } from '@/lib/request-size-guard'
+import { publicError } from '@/lib/logging/redact'
 
 export const dynamic = 'force-dynamic'
 
@@ -170,7 +171,7 @@ export async function POST(req: Request) {
       } catch (error) {
         console.error('Error handling PDF download:', error)
         return NextResponse.json(
-          { error: error instanceof Error ? error.message : 'Failed to generate PDF document' },
+          publicError('slide-pdf', error, 'Failed to generate PDF document'),
           { status: 500 },
         )
       }

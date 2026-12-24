@@ -34,6 +34,12 @@ from util import (
 sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
 
+# Appended, not inserted first, so backend modules cannot shadow stdlib or installed packages.
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from log_security import install_stream_redaction  # noqa: E402
+
+install_stream_redaction()
+
 
 TaskType = Literal["embeddings", "reranking", "text_generation"]
 

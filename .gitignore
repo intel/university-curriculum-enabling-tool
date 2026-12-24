@@ -57,3 +57,6 @@ node_env.bat
 
 # temp
 /test
+
+# Service logs (T7)
+/.process-manager/

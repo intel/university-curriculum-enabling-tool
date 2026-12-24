@@ -22,7 +22,10 @@ const FORBIDDEN_DIR_NAMES = new Set([
 ]);
 const ENV_TEMPLATE_NAMES = new Set(['.env.template', '.env.example', '.env.sample']);
 const BACKEND_FORBIDDEN =
-  /(^|\/)backend\/(images(\/|$)|upload_security\/(test_[^/]*\.py|conftest\.py|pytest\.ini|requirements-test\.txt)$)/;
+  /(^|\/)backend\/(images(\/|$)|tests(\/|$)|upload_security\/(test_[^/]*\.py|conftest\.py|pytest\.ini|requirements-test\.txt)$)/;
+// Test and spec sources (e.g. redact.test.ts) must not ship. Anything under node_modules or thirdparty returns
+// earlier in classifyForbidden, so vendored test files are never flagged.
+const TEST_SOURCE_FILE = /\.(test|spec)\.(ts|tsx|js|jsx|mjs|cjs)$/;
 const BINARY_EXTENSIONS =
   /\.(png|jpe?g|gif|webp|ico|bmp|avif|woff2?|ttf|otf|eot|pdf|zip|gz|tgz|br|node|so|dll|exe|dylib|wasm|mp[34]|wav|onnx|bin|db|traineddata)$/i;
 
@@ -110,7 +113,7 @@ export function classifyForbidden(distRelPath) {
   if (/^\.(npmrc|netrc|pypirc)$/.test(base)) return 'credentials-file';
   if (/\.(db|sqlite|sqlite3)(-wal|-shm|-journal)?$/i.test(base)) return 'database';
   if (/\.(log|pyc|pyo)$/i.test(base)) return 'generated-artifact';
-  if (BACKEND_FORBIDDEN.test(rel)) return 'test-or-runtime-data';
+  if (BACKEND_FORBIDDEN.test(rel) || TEST_SOURCE_FILE.test(base)) return 'test-or-runtime-data';
   return null;
 }
 
