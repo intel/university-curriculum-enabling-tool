@@ -156,6 +156,168 @@ function isPidRunning(pid) {
   }
 }
 
+const DIGIT_CHARS = '0123456789';
+
+// Start time tells a managed process apart from a reused PID: clock ticks from /proc on Linux, FILETIME via
+// PowerShell on Windows. Returns null when unavailable, which skips the check (see docs/guides/troubleshooting.md).
+function getProcStartTime(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (isWindows) {
+    // The PID is rebuilt from the constant digit table, so no input character reaches the command text.
+    let safePid = '';
+    for (const ch of String(pid)) {
+      const index = DIGIT_CHARS.indexOf(ch);
+      if (index < 0) return null;
+      safePid += DIGIT_CHARS[index];
+    }
+    try {
+      const result = spawnSync('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-Command',
+        `(Get-Process -Id ${safePid}).StartTime.ToFileTimeUtc()`,
+      ], { encoding: 'utf8', timeout: 10000, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+      const out = String(result.stdout || '').trim();
+      return /^\d+$/.test(out) ? out : null;
+    } catch (_) {
+      return null;
+    }
+  }
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function isManagedPidRunning(info) {
+  if (!info || !isPidRunning(info.pid)) return false;
+  if (!info.procStart) return true;
+  const current = getProcStartTime(info.pid);
+  return current === null || current === info.procStart;
+}
+
+// ── Service environment (T6) ──────────────────────────────────────────────────
+// Services get only the variables they need, never the launcher's full environment.
+// Non-secret variables that proxies, custom CAs, offline or mirrored model hubs and runtime tuning depend on.
+// frontend/src/lib/ovms/converter-env.ts keeps an identical list; tests/security/native-process.test.mjs checks they match.
+export const PASSTHROUGH_ENV_NAMES = [
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY',
+  'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'NODE_EXTRA_CA_CERTS',
+  'HF_ENDPOINT', 'HF_HUB_OFFLINE', 'TRANSFORMERS_OFFLINE',
+  'XDG_CACHE_HOME', 'XDG_CONFIG_HOME',
+  'OMP_NUM_THREADS', 'CUDA_VISIBLE_DEVICES',
+  'PYTHONIOENCODING', 'PYTHONUNBUFFERED',
+];
+
+const BASE_ENV = new RegExp(
+  '^(PATH|HOME|USER|LOGNAME|LANG|LC_[A-Z_]+|TZ|TMPDIR|TEMP|TMP|NODE_ENV|SYSTEMROOT|WINDIR|COMSPEC|PATHEXT|' +
+  'USERPROFILE|USERNAME|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES|PROGRAMFILES\\(X86\\)|NUMBER_OF_PROCESSORS|' +
+  `PROCESSOR_ARCHITECTURE|HOMEDRIVE|HOMEPATH|UCET_[A-Z0-9_]+|${PASSTHROUGH_ENV_NAMES.join('|')})$`, 'i');
+
+// UCET_EXTRA_ENV=NAME1,NAME2 passes more variables from the launcher to every service.
+function extraPassthroughNames(source) {
+  const names = new Set();
+  for (const raw of String(source.UCET_EXTRA_ENV || '').split(',')) {
+    const name = raw.trim();
+    if (/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(name)) names.add(name.toLowerCase());
+  }
+  return names;
+}
+
+const PYTHON_ENV = 'PYTHON(UNBUFFERED|IOENCODING|UTF8|DONTWRITEBYTECODE)';
+const GPU_ENV =
+  'LD_LIBRARY_PATH|ONEAPI_[A-Z_]+|SYCL_[A-Z_]+|ZES_[A-Z_]+|ZE_[A-Z_]+|SETVARS_[A-Z_]+|OCL_[A-Z_]+|UR_[A-Z_]+|IPEX_[A-Z_]+';
+
+// HF_TOKEN reaches only the frontend and OVMS; PAYLOAD_SECRET only the frontend.
+const SERVICE_ENV = {
+  frontend: new RegExp(
+    '^(PERSONA(_VIEW)?|HOSTNAME|HOST|PORT|PROVIDER(_[A-Z]+)*|PACKAGE_ROOT|DATABASE_URL|PAYLOAD_[A-Z_]+|HF_TOKEN|' +
+    'STANDALONE_BUILD|IMAGES_DIRECTORY|NEXT_[A-Z_]+|RAG_[A-Z_]+|RERANK_[A-Z_]+|MAX_[A-Z_]+|OVMS_[A-Z_]+|' +
+    'OLLAMA_[A-Z_]+|FASTAPI_[A-Z_]+|BACKEND_[A-Z_]+|FRONTEND_[A-Z_]+|ALLOWED_LLM_[A-Z_]+|LLM_[A-Z_]+|' +
+    'ASSESSMENT_[A-Z_]+|RESPONSE_[A-Z_]+|DEBUG_[A-Z_]+)$', 'i'),
+  // The backend loads BLIP from Hugging Face at start-up, so it needs the cache location but never the token.
+  backend: new RegExp(`^(BACKEND_[A-Z_]+|FRONTEND_URL|MAX_REQUEST_BODY_BYTES|HF_HOME|HF_HUB_CACHE|${PYTHON_ENV})$`, 'i'),
+  ollama:  new RegExp(`^(OLLAMA_[A-Z_]+|PROVIDER_HOST|${GPU_ENV})$`, 'i'),
+  ovms:    new RegExp(
+    `^(HF_[A-Z_]+|HUGGING[A-Z_]*|OVMS_[A-Z_]+|PROVIDER_HOST|TRANSFORMERS_[A-Z_]+|TOKENIZERS_[A-Z_]+|${PYTHON_ENV}|${GPU_ENV})$`, 'i'),
+};
+
+const ENV_KEY_CHARS = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_()';
+
+// Rebuilds a value character by character, dropping NUL and other control characters that no
+// environment block can hold; tabs are kept. Breaks the taint chain for the spawn() env sink.
+function copyEnvValue(value) {
+  let copy = '';
+  for (const ch of String(value)) {
+    const code = ch.codePointAt(0);
+    if (code === 9 || (code >= 32 && code !== 127)) copy += ch;
+  }
+  return copy;
+}
+
+function copyEnvKey(key) {
+  let copy = '';
+  for (const ch of key) {
+    const index = ENV_KEY_CHARS.indexOf(ch);
+    if (index < 0) return '';
+    copy += ENV_KEY_CHARS[index];
+  }
+  return copy;
+}
+
+const logName = (name) => String(name).replace(/[^A-Za-z0-9_.-]/g, '?');
+
+// Dropped names are warned about once per service. Names only, never values.
+const warnedEnv = new Set();
+function warnOnce(id, message) {
+  if (warnedEnv.has(id)) return;
+  warnedEnv.add(id);
+  console.warn(`[ProcessManager] ${message}`);
+}
+
+// The launcher's environment (source) is filtered silently. Explicit entries (extra) are filtered too, so a
+// caller cannot widen a service's secrets, but each dropped name is logged.
+export function buildServiceEnv(name, extra = {}, source = process.env) {
+  const target = {};
+  const allowed = SERVICE_ENV[name];
+  if (!allowed) {
+    warnOnce(`service:${name}`, `Unknown service '${logName(name)}': only the base environment is passed`);
+  }
+  const userNames = extraPassthroughNames(source);
+  const permitted = (key) => BASE_ENV.test(key) || (allowed && allowed.test(key)) || userNames.has(key.toLowerCase());
+  const fill = (entries, explicit) => {
+    for (const [key, value] of Object.entries(entries)) {
+      if (value === undefined || value === null) continue;
+      const safeKey = copyEnvKey(key);
+      if (!safeKey) continue;
+      if (!permitted(key)) {
+        if (explicit) {
+          warnOnce(`env:${name}:${safeKey}`, `Environment variable '${safeKey}' was not passed to '${logName(name)}'; allow it with UCET_EXTRA_ENV=${safeKey}`);
+        }
+        continue;
+      }
+      target[safeKey] = copyEnvValue(value);
+    }
+  };
+  fill(source, false);
+  fill(extra, true);
+  return target;
+}
+
+function isRunningAsRoot() {
+  return !isWindows && typeof process.getuid === 'function' && process.getuid() === 0;
+}
+
+// Administrator rights: `fltmc` only succeeds from an elevated token.
+function isWindowsElevated() {
+  if (!isWindows) return false;
+  try {
+    return spawnSync('fltmc', [], { stdio: 'ignore', shell: false, windowsHide: true }).status === 0;
+  } catch (_) {
+    return false;
+  }
+}
+
 function getLogPaths(name) {
   const safeName = name.replace(/[^a-zA-Z0-9_\-]/g, '_');
   return {
@@ -267,10 +429,20 @@ export function startProcess(options) {
       return resolve({ success: false, error: 'name and script are required' });
     }
 
+    if (isRunningAsRoot() && process.env.UCET_ALLOW_ROOT !== '1') {
+      return resolve({
+        success: false,
+        error: 'Refusing to start services as root. Run as an unprivileged user, or set UCET_ALLOW_ROOT=1 to override.',
+      });
+    }
+    if (isWindowsElevated()) {
+      warnOnce('elevated', 'Running as Administrator; services inherit elevated rights. Prefer a standard user account.');
+    }
+
     const state = readState();
 
     // Already running - skip
-    if (state[name] && isPidRunning(state[name].pid)) {
+    if (state[name] && isManagedPidRunning(state[name])) {
       console.log(
         `[ProcessManager] '${name}' already running (PID: ${state[name].pid})`
       );
@@ -283,7 +455,23 @@ export function startProcess(options) {
 
     const executable = resolvedInterpreter || script;
     const spawnArgs  = resolvedInterpreter ? [script, ...args] : [...args];
-    const mergedEnv  = { ...process.env, ...env };
+    // Final copy for spawn(): names come from the constant key table, values lose control characters.
+    const mergedEnv  = {};
+    for (const [key, value] of Object.entries(buildServiceEnv(name, env, process.env))) {
+      let safeKey = '';
+      for (const ch of key) {
+        const index = ENV_KEY_CHARS.indexOf(ch);
+        if (index < 0) { safeKey = ''; break; }
+        safeKey += ENV_KEY_CHARS[index];
+      }
+      if (!safeKey) continue;
+      let safeValue = '';
+      for (const ch of String(value)) {
+        const code = ch.codePointAt(0);
+        if (code === 9 || (code >= 32 && code !== 127)) safeValue += String.fromCodePoint(code);
+      }
+      mergedEnv[safeKey] = safeValue;
+    }
 
     const { out: outLog, err: errLog } = getLogPaths(name);
 
@@ -332,6 +520,7 @@ export function startProcess(options) {
       cwd,
       namespace,
       status:     'online',
+      procStart:  getProcStartTime(pid),
       pm_uptime:  Date.now(),
       created_at: Date.now(),
       outLog,
@@ -373,7 +562,7 @@ export async function stopProcess(name, options = {}) {
     const info = state[n];
     if (!info) continue;
 
-    if (info.pid && isPidRunning(info.pid)) {
+    if (isManagedPidRunning(info)) {
       try {
         await killPidGracefully(info.pid, n);
       } catch (err) {
@@ -444,7 +633,7 @@ export function listProcesses(options = {}) {
   // Reconcile status with actual running PIDs
   let stateChanged = false;
   for (const info of entries) {
-    const alive = info.pid ? isPidRunning(info.pid) : false;
+    const alive = isManagedPidRunning(info);
     if (info.status === 'online' && !alive) {
       state[info.name].status = 'stopped';
       info.status = 'stopped';

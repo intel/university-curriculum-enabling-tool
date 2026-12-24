@@ -10,6 +10,7 @@ import os from 'os';
 import archiver from 'archiver';
 import { fileURLToPath } from 'url';
 import { resolvePaths } from './path-resolver.mjs';
+import { sanitizeProviderHost } from './provider-host.mjs';
 import { redactLine } from './log-redact.mjs';
 import { spawnSync } from 'child_process';
 import { createWriteStream } from 'fs';
@@ -524,6 +525,7 @@ function getOllamaEnvironmentVariables(rootDir) {
       envVars[varName] = value;
     }
   });
+  envVars.PROVIDER_HOST = sanitizeProviderHost(envVars.PROVIDER_HOST);
   return envVars;
 }
 
@@ -555,6 +557,7 @@ function getOvmsEnvironmentVariables(rootDir) {
       envVars[varName] = value;
     }
   });
+  envVars.PROVIDER_HOST = sanitizeProviderHost(envVars.PROVIDER_HOST);
   return envVars;
 }
 
@@ -1755,7 +1758,7 @@ export async function startBackend() {
       interpreter: venvPythonPath,
       cwd: backendPath,
       namespace,
-      env: { ...process.env },
+      env: {},
     });
 
     if (!result.success) throw new Error(result.error || 'Failed to start backend');
@@ -1998,7 +2001,7 @@ export async function startOvms() {
       args: scriptArgs,
       cwd: ovmsBackendPath,
       namespace,
-      env: { ...process.env, ...envVars },
+      env: envVars,
     });
 
     if (!result.success) throw new Error(result.error || 'Failed to start OVMS');
@@ -2088,14 +2091,7 @@ export async function setupOllama(force = false) {
       }
       await spawnCommand('chmod', ['+x', 'start-ollama.sh']);
 
-      const envVars = getOllamaEnvironmentVariables(root);
-      const providerHost = envVars.PROVIDER_HOST || '127.0.0.1:5950';
-      let scriptContent = fs.readFileSync('start-ollama.sh', 'utf8');
-      if (!scriptContent.includes('OLLAMA_HOST')) {
-        scriptContent = scriptContent.replace(/\.\/ollama serve/, `export OLLAMA_HOST=${providerHost}\n./ollama serve`);
-        fs.writeFileSync('start-ollama.sh', scriptContent, 'utf8');
-      }
-
+      // OLLAMA_HOST is passed through the service environment at start, not written into the script.
       if (fs.existsSync(ollamaArchive)) fs.unlinkSync(ollamaArchive);
     }
 
@@ -2132,7 +2128,7 @@ export async function startOllama() {
         args: ['serve'],
         cwd: ollamaPath,
         namespace,
-        env: { ...process.env, ...envVars },
+        env: { ...envVars, OLLAMA_HOST: envVars.PROVIDER_HOST },
       });
       if (!result.success) throw new Error(result.error || 'Failed to start Ollama');
     } else {
@@ -2146,7 +2142,7 @@ export async function startOllama() {
         script: startOllamaScriptPath,
         cwd: ollamaPath,
         namespace,
-        env: { ...process.env, ...envVars },
+        env: { ...envVars, OLLAMA_HOST: envVars.PROVIDER_HOST },
       });
       if (!result.success) throw new Error(result.error || 'Failed to start Ollama');
     }
@@ -2183,7 +2179,6 @@ export async function startFrontend(persona) {
       cwd: standaloneDir,
       namespace,
       env: {
-        ...process.env,
         NODE_ENV: 'production',
         PERSONA: persona.toLowerCase(),
         HOSTNAME: '127.0.0.1',

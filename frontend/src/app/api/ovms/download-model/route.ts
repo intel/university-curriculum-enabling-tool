@@ -10,10 +10,13 @@
 
 import { NextRequest, NextResponse } from 'next/server'
 import { publicError } from '@/lib/logging/redact'
+import { buildConverterEnv } from '@/lib/ovms/converter-env'
 import { spawn } from 'child_process'
 import path from 'path'
 import os from 'os'
 import fs from 'fs'
+
+const ENV_KEY_CHARS = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_()'
 
 /**
  * POST /api/ovms/download-model
@@ -175,13 +178,12 @@ export async function POST(request: NextRequest) {
           envPath += taintedEnvPath[i]
         }
 
-        const env: NodeJS.ProcessEnv = {
-          ...process.env,
-          HF_HOME: hfCacheDir,
-          TRANSFORMERS_CACHE: hfCacheDir,
-          HF_HUB_CACHE: hfCacheDir,
-          PATH: `${venvBin}${pathSep}${envPath}`,
-        }
+        const env = buildConverterEnv()
+        env.HF_HOME = hfCacheDir
+        env.TRANSFORMERS_CACHE = hfCacheDir
+        env.HF_HUB_CACHE = hfCacheDir
+        env.PATH = `${venvBin}${pathSep}${envPath}`
+        fs.mkdirSync(hfCacheDir, { recursive: true, mode: 0o700 })
 
         if (token) {
           // Break taint chain for HF_TOKEN using character-by-character copying
@@ -192,9 +194,31 @@ export async function POST(request: NextRequest) {
           env.HF_TOKEN = sanitizedToken
         }
 
+        // Final copy for spawn(): names come from the constant key table, values lose control characters.
+        const spawnEnv = {} as NodeJS.ProcessEnv
+        for (const [key, value] of Object.entries(env)) {
+          if (value === undefined) continue
+          let safeKey = ''
+          for (const ch of key) {
+            const index = ENV_KEY_CHARS.indexOf(ch)
+            if (index < 0) {
+              safeKey = ''
+              break
+            }
+            safeKey += ENV_KEY_CHARS[index]
+          }
+          if (!safeKey) continue
+          let safeValue = ''
+          for (const ch of String(value)) {
+            const code = ch.codePointAt(0) as number
+            if (code === 9 || (code >= 32 && code !== 127)) safeValue += String.fromCodePoint(code)
+          }
+          spawnEnv[safeKey] = safeValue
+        }
+
         // Spawn Python process using venv Python
         const pythonProcess = spawn(sanitizedVenvPython, pythonArgs, {
-          env,
+          env: spawnEnv,
           cwd: path.join(backendDir, 'ovms_service'),
         })
 
