@@ -21,6 +21,17 @@ $machinePath = [System.Environment]::GetEnvironmentVariable("PATH", "Machine")
 $userPath    = [System.Environment]::GetEnvironmentVariable("PATH", "User")
 $env:PATH    = "$machinePath;$userPath"
 
+# .env files hold tokens; keep them owner-only (SYSTEM and Administrators keep access for backup and cleanup).
+function Set-OwnerOnlyAcl {
+    param([string]$Path)
+    if (-not (Test-Path $Path)) { return }
+    $account = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    & icacls $Path /inheritance:r /grant:r "${account}:F" '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "WARNING: Could not restrict access to $Path" -ForegroundColor Yellow
+    }
+}
+
 function Find-AndRegisterGit {
     $gitCmd = Get-Command git -ErrorAction SilentlyContinue
     if ($gitCmd) {
@@ -263,6 +274,7 @@ if (Test-Path $EnvFile) {
 } else {
     Write-Host "Warning: .env file not found, PROVIDER not set."
 }
+Set-OwnerOnlyAcl $EnvFile
  
 # Check for local Node.js installation
 $NodeDir = Join-Path $ProjectRoot "thirdparty\node"
@@ -499,6 +511,7 @@ if ($IsDistPackage -eq $false) {
             Write-Host "Frontend .env file already exists and PAYLOAD_SECRET is set."
         }
     }
+    Set-OwnerOnlyAcl $FrontendEnv
  
     Set-Location ".."
  
@@ -640,6 +653,7 @@ if ($IsDistPackage -eq $false) {
             } else {
                 Write-Host "PAYLOAD_SECRET already set in next-$persona/standalone/.env"
             }
+            Set-OwnerOnlyAcl $StandaloneEnvPath
         }
     }
  

@@ -154,6 +154,9 @@ else
   echo "Warning: .env file not found, PROVIDER not set."
 fi
 
+# .env holds tokens; keep it owner-only
+[ -f "$SCRIPT_DIR/.env" ] && chmod 600 "$SCRIPT_DIR/.env"
+
 # Check for local Node.js installation
 NODE_DIR="$SCRIPT_DIR/thirdparty/node"
 NODE_BIN="$NODE_DIR/bin/node"
@@ -367,6 +370,8 @@ if [ "$IS_DIST_PACKAGE" = false ]; then
       echo "Frontend .env file already exists and PAYLOAD_SECRET is set."
     fi
   fi
+
+  [ -f ".env" ] && chmod 600 .env
 
   cd .. || exit 1
 

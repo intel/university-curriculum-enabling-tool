@@ -6,7 +6,7 @@ Pillow==13.0.0
 python-dotenv==1.2.2
 
 torch
-transformers==5.12.1
+transformers==5.25.1
 pathlib==1.0.1
 python-multipart==0.0.32
 scipy==1.15.3
